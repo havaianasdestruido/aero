@@ -392,25 +392,33 @@ impl<B: NetBackend> VirtioNet<B> {
             let descs = chain.descriptors();
             let mut header_off = 0usize;
             let mut remaining_pkt = pkt.as_slice();
+            let mut write_failed = false;
 
             for d in descs {
                 let mut off = 0usize;
                 let d_len = d.len as usize;
                 if header_off < hdr_len {
                     let take = (hdr_len - header_off).min(d_len);
-                    mem.write(d.addr, &header_bytes[header_off..header_off + take])
-                        .map_err(|_| VirtioDeviceError::IoError)?;
+                    if mem
+                        .write(d.addr, &header_bytes[header_off..header_off + take])
+                        .is_err()
+                    {
+                        write_failed = true;
+                        break;
+                    }
                     header_off += take;
                     off += take;
                 }
                 if off < d_len && !remaining_pkt.is_empty() {
                     let take = remaining_pkt.len().min(d_len - off);
-                    let addr = d
-                        .addr
-                        .checked_add(off as u64)
-                        .ok_or(VirtioDeviceError::IoError)?;
-                    mem.write(addr, &remaining_pkt[..take])
-                        .map_err(|_| VirtioDeviceError::IoError)?;
+                    let Some(addr) = d.addr.checked_add(off as u64) else {
+                        write_failed = true;
+                        break;
+                    };
+                    if mem.write(addr, &remaining_pkt[..take]).is_err() {
+                        write_failed = true;
+                        break;
+                    }
                     remaining_pkt = &remaining_pkt[take..];
                 }
                 if header_off == hdr_len && remaining_pkt.is_empty() {
@@ -418,9 +426,13 @@ impl<B: NetBackend> VirtioNet<B> {
                 }
             }
 
-            if header_off != hdr_len || !remaining_pkt.is_empty() {
-                // Should not happen because we pre-flight capacity, but treat as a malformed
-                // chain and complete it so the driver can recycle the buffer.
+            if write_failed || header_off != hdr_len || !remaining_pkt.is_empty() {
+                // The chain has already been removed from `rx_buffers`, so returning an
+                // error here would leak it: the driver would never see a used-ring entry
+                // and could never recycle the buffer. A guest DMA write failure (e.g. a
+                // descriptor pointing outside RAM) or a malformed chain must therefore
+                // still complete the chain, with `used.len = 0`, so the driver can
+                // reclaim it. The frame itself is dropped.
                 need_irq |= queue
                     .add_used(mem, chain.head_index(), 0)
                     .map_err(|_| VirtioDeviceError::IoError)?;
@@ -1171,5 +1183,77 @@ mod tests {
             avail_idx - qsize,
             "extra RX buffers should be completed with used.len=0 once the internal queue is full"
         );
+    }
+
+    #[test]
+    fn rx_dma_write_error_completes_chain_with_zero_len_instead_of_leaking_it() {
+        // Regression test: a posted RX buffer whose descriptor points outside guest
+        // RAM used to make `flush_rx` return `IoError` after the chain had already
+        // been removed from `rx_buffers`. The chain then never appeared in the used
+        // ring, so the driver permanently lost that RX buffer.
+        let mut backend = LoopbackNet::default();
+        backend.rx_packets.push(vec![0x11u8; 14]);
+        let frame2 = vec![0x22u8; 14];
+        backend.rx_packets.push(frame2.clone());
+
+        let mut dev = VirtioNet::new(backend, [0; 6]);
+        dev.set_features(0);
+
+        let mut mem = GuestRam::new(0x10000);
+        let desc_table = 0x1000;
+        let avail = 0x2000;
+        let used = 0x3000;
+
+        // Chain 0: capacity is sufficient, but the buffer address is outside RAM.
+        write_desc(&mut mem, desc_table, 0, 0x20_0000, 64, VIRTQ_DESC_F_WRITE, 0);
+        // Chain 1: a normal buffer that must still receive the next frame.
+        let buf1 = 0x4000;
+        write_desc(&mut mem, desc_table, 1, buf1, 64, VIRTQ_DESC_F_WRITE, 0);
+
+        write_u16_le(&mut mem, avail, 0).unwrap();
+        write_u16_le(&mut mem, avail + 2, 1).unwrap();
+        write_u16_le(&mut mem, avail + 4, 0).unwrap();
+        write_u16_le(&mut mem, used, 0).unwrap();
+        write_u16_le(&mut mem, used + 2, 0).unwrap();
+
+        let mut queue = VirtQueue::new(
+            VirtQueueConfig {
+                size: 8,
+                desc_addr: desc_table,
+                avail_addr: avail,
+                used_addr: used,
+            },
+            false,
+        )
+        .unwrap();
+
+        let chain0 = match queue.pop_descriptor_chain(&mem).unwrap().unwrap() {
+            PoppedDescriptorChain::Chain(chain) => chain,
+            PoppedDescriptorChain::Invalid { error, .. } => {
+                panic!("unexpected descriptor chain parse error: {error:?}")
+            }
+        };
+        // Must not error, and chain 0 must be completed with used.len = 0.
+        dev.process_rx(chain0, &mut queue, &mut mem).unwrap();
+        assert_eq!(read_u16_le(&mem, used + 2).unwrap(), 1);
+        let len_bytes = mem.get_slice(used + 8, 4).unwrap();
+        assert_eq!(u32::from_le_bytes(len_bytes.try_into().unwrap()), 0);
+        assert!(dev.rx_buffers.is_empty());
+
+        // The next posted buffer still receives the following frame.
+        write_u16_le(&mut mem, avail + 2, 2).unwrap();
+        write_u16_le(&mut mem, avail + 4 + 2, 1).unwrap();
+        let chain1 = match queue.pop_descriptor_chain(&mem).unwrap().unwrap() {
+            PoppedDescriptorChain::Chain(chain) => chain,
+            PoppedDescriptorChain::Invalid { error, .. } => {
+                panic!("unexpected descriptor chain parse error: {error:?}")
+            }
+        };
+        dev.process_rx(chain1, &mut queue, &mut mem).unwrap();
+        assert_eq!(read_u16_le(&mem, used + 2).unwrap(), 2);
+        let payload = mem
+            .get_slice(buf1 + VirtioNetHdr::BASE_LEN as u64, frame2.len())
+            .unwrap();
+        assert_eq!(payload, frame2);
     }
 }

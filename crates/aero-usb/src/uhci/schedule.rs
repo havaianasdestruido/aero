@@ -1,4 +1,6 @@
+use alloc::collections::BTreeMap;
 use alloc::vec;
+use alloc::vec::Vec;
 
 use crate::device::{UsbInResult, UsbOutResult};
 use crate::hub::RootHub;
@@ -59,11 +61,81 @@ impl LinkPointer {
     }
 }
 
+/// USB data-toggle state for non-control endpoints, keyed by
+/// `(device address, endpoint number, is_in)`.
+///
+/// The value is the toggle the device side expects/sends next (`false` =
+/// DATA0, `true` = DATA1); endpoints start at DATA0 after reset,
+/// `SET_CONFIGURATION`, `SET_INTERFACE` or `CLEAR_FEATURE(ENDPOINT_HALT)`.
+/// The toggle flips only after a successfully ACKed data packet; NAK, STALL
+/// and timeout leave it unchanged (USB 2.0 section 8.6).
+///
+/// Endpoint 0 is intentionally not tracked here: its toggle sequence is
+/// driven by the control-transfer stage (SETUP is always DATA0, the data
+/// stage starts at DATA1 and the status stage is always DATA1), which the
+/// schedule walker cannot see. `AttachedUsbDevice` owns that stage machine.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DataToggles {
+    expected: BTreeMap<(u8, u8, bool), bool>,
+}
+
+impl DataToggles {
+    pub(crate) fn expected(&self, dev_addr: u8, endpoint: u8, is_in: bool) -> bool {
+        self.expected
+            .get(&(dev_addr, endpoint, is_in))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    fn flip(&mut self, dev_addr: u8, endpoint: u8, is_in: bool) {
+        let cur = self.expected(dev_addr, endpoint, is_in);
+        self.expected.insert((dev_addr, endpoint, is_in), !cur);
+    }
+
+    fn set(&mut self, dev_addr: u8, endpoint: u8, is_in: bool, toggle: bool) {
+        self.expected.insert((dev_addr, endpoint, is_in), toggle);
+    }
+
+    fn reset_device(&mut self, dev_addr: u8) {
+        self.expected.retain(|&(addr, _, _), _| addr != dev_addr);
+    }
+
+    fn reset_endpoint(&mut self, dev_addr: u8, endpoint: u8, is_in: bool) {
+        self.expected.remove(&(dev_addr, endpoint, is_in));
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.expected.clear();
+    }
+
+    /// Snapshot encoding: one `[dev_addr, endpoint, is_in, toggle]` record
+    /// per tracked endpoint.
+    pub(crate) fn snapshot_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.expected.len() * 4);
+        for (&(addr, ep, is_in), &toggle) in &self.expected {
+            out.extend_from_slice(&[addr, ep, is_in as u8, toggle as u8]);
+        }
+        out
+    }
+
+    pub(crate) fn load_snapshot_bytes(&mut self, bytes: &[u8]) {
+        self.expected.clear();
+        for rec in bytes.chunks_exact(4) {
+            let (addr, ep) = (rec[0], rec[1]);
+            if addr > 127 || ep == 0 || ep > 15 {
+                continue;
+            }
+            self.expected.insert((addr, ep, rec[2] != 0), rec[3] != 0);
+        }
+    }
+}
+
 pub(crate) struct ScheduleContext<'a, M: MemoryBus + ?Sized> {
     pub mem: &'a mut M,
     pub hub: &'a mut RootHub,
     pub usbsts: &'a mut u16,
     pub usbint_causes: &'a mut u16,
+    pub toggles: &'a mut DataToggles,
 }
 
 pub(crate) fn process_frame<M: MemoryBus + ?Sized>(
@@ -182,11 +254,13 @@ mod tests {
         let mut hub = RootHub::new();
         let mut usbsts = 0u16;
         let mut usbint_causes = 0u16;
+        let mut toggles = DataToggles::default();
         let mut ctx = ScheduleContext {
             mem: &mut mem,
             hub: &mut hub,
             usbsts: &mut usbsts,
             usbint_causes: &mut usbint_causes,
+            toggles: &mut toggles,
         };
 
         let flbaseadd = 0u32;
@@ -217,11 +291,13 @@ mod tests {
         let mut hub = RootHub::new();
         let mut usbsts = 0u16;
         let mut usbint_causes = 0u16;
+        let mut toggles = DataToggles::default();
         let mut ctx = ScheduleContext {
             mem: &mut mem,
             hub: &mut hub,
             usbsts: &mut usbsts,
             usbint_causes: &mut usbint_causes,
+            toggles: &mut toggles,
         };
 
         // Force an overflow in `flbaseadd + frame_index*4`.
@@ -229,6 +305,73 @@ mod tests {
 
         assert_ne!(usbsts & USBSTS_USBERRINT, 0);
         assert_ne!(usbsts & USBSTS_HSE, 0);
+    }
+
+    #[test]
+    fn data_toggles_start_at_data0_and_flip_per_endpoint_direction() {
+        let mut toggles = DataToggles::default();
+        // Every endpoint/direction starts at DATA0.
+        assert!(!toggles.expected(5, 1, true));
+        assert!(!toggles.expected(5, 1, false));
+
+        toggles.flip(5, 1, true);
+        assert!(toggles.expected(5, 1, true));
+        // The opposite direction and other devices are independent.
+        assert!(!toggles.expected(5, 1, false));
+        assert!(!toggles.expected(6, 1, true));
+
+        toggles.flip(5, 1, true);
+        assert!(!toggles.expected(5, 1, true));
+    }
+
+    #[test]
+    fn data_toggles_resync_on_set_configuration_and_clear_halt() {
+        let mut toggles = DataToggles::default();
+        toggles.flip(5, 1, true);
+        toggles.flip(5, 2, false);
+        toggles.flip(6, 1, true);
+
+        // CLEAR_FEATURE(ENDPOINT_HALT) for EP1 IN resets only that endpoint.
+        let clear_halt = SetupPacket {
+            bm_request_type: 0x02, // HostToDevice | Standard | Endpoint
+            b_request: 1,
+            w_value: 0,
+            w_index: 0x81,
+            w_length: 0,
+        };
+        apply_setup_toggle_resync(&mut toggles, 5, &clear_halt);
+        assert!(!toggles.expected(5, 1, true));
+        assert!(toggles.expected(5, 2, false));
+
+        // SET_CONFIGURATION resets every endpoint of the device, not others.
+        let set_config = SetupPacket {
+            bm_request_type: 0x00, // HostToDevice | Standard | Device
+            b_request: 9,
+            w_value: 1,
+            w_index: 0,
+            w_length: 0,
+        };
+        apply_setup_toggle_resync(&mut toggles, 5, &set_config);
+        assert!(!toggles.expected(5, 2, false));
+        assert!(toggles.expected(6, 1, true));
+    }
+
+    #[test]
+    fn data_toggles_snapshot_roundtrip_ignores_invalid_records() {
+        let mut toggles = DataToggles::default();
+        toggles.flip(5, 1, true);
+        toggles.set(5, 2, false, true);
+
+        let bytes = toggles.snapshot_bytes();
+        let mut restored = DataToggles::default();
+        restored.load_snapshot_bytes(&bytes);
+        assert!(restored.expected(5, 1, true));
+        assert!(restored.expected(5, 2, false));
+        assert!(!restored.expected(5, 1, false));
+
+        // Corrupted records (address > 127, endpoint 0) are dropped.
+        restored.load_snapshot_bytes(&[200, 1, 1, 1, 5, 0, 1, 1]);
+        assert!(!restored.expected(5, 1, true));
     }
 }
 
@@ -374,6 +517,9 @@ fn process_single_td<M: MemoryBus + ?Sized>(
     let pid = (token & 0xff) as u8;
     let dev_addr = ((token >> 8) & 0x7f) as u8;
     let endpoint = ((token >> 15) & 0x0f) as u8;
+    // UHCI TD token bit 19: data toggle (0 = DATA0, 1 = DATA1). For OUT it is
+    // the PID the host sends; for IN it is the PID the host expects.
+    let data_toggle = (token >> 19) & 1 != 0;
 
     let max_len_field = ((token >> 21) & 0x7ff) as u16;
     let max_len = if max_len_field == 0x7ff {
@@ -414,6 +560,7 @@ fn process_single_td<M: MemoryBus + ?Sized>(
             let setup = SetupPacket::from_bytes(bytes);
             match dev.handle_setup(setup) {
                 UsbOutResult::Ack => {
+                    apply_setup_toggle_resync(ctx.toggles, dev_addr, &setup);
                     complete_td(&mut *ctx.mem, &mut *ctx.usbsts, td_addr, status, 8, false);
                     if status & TD_CTRL_IOC != 0 {
                         *ctx.usbsts |= USBSTS_USBINT;
@@ -457,12 +604,38 @@ fn process_single_td<M: MemoryBus + ?Sized>(
             }
         }
         PID_OUT => {
+            // Duplicate suppression (USB 2.0 section 8.6): an OUT packet whose
+            // toggle does not match the endpoint's expected toggle is a
+            // retransmission of a packet the device already accepted (its ACK
+            // was lost). ACK it again and complete the TD, but do not deliver
+            // the payload a second time and do not flip the toggle.
+            if endpoint != 0 && data_toggle != ctx.toggles.expected(dev_addr, endpoint, false) {
+                complete_td(
+                    &mut *ctx.mem,
+                    &mut *ctx.usbsts,
+                    td_addr,
+                    status,
+                    max_len,
+                    false,
+                );
+                if status & TD_CTRL_IOC != 0 {
+                    *ctx.usbsts |= USBSTS_USBINT;
+                    *ctx.usbint_causes |= USBINT_CAUSE_IOC;
+                }
+                return TdProgress::Advanced {
+                    next_link,
+                    stop: false,
+                };
+            }
             let mut out_data = vec![0u8; max_len];
             if max_len != 0 {
                 ctx.mem.read_physical(buffer as u64, &mut out_data);
             }
             match dev.handle_out(endpoint, &out_data) {
                 UsbOutResult::Ack => {
+                    if endpoint != 0 {
+                        ctx.toggles.flip(dev_addr, endpoint, false);
+                    }
                     complete_td(
                         &mut *ctx.mem,
                         &mut *ctx.usbsts,
@@ -514,6 +687,35 @@ fn process_single_td<M: MemoryBus + ?Sized>(
         }
         PID_IN => match dev.handle_in(endpoint, max_len) {
             UsbInResult::Data(mut data) => {
+                // Toggle mismatch on IN: the device sent the toggle it had
+                // pending, but the host expected the other one, i.e. this is
+                // the retransmission of a packet the host already received
+                // (its ACK was lost). The host ACKs and discards it; ACKing
+                // flips the device toggle back into sync with the host's
+                // expectation, so the next packet uses the TD's toggle value.
+                // Complete the TD as a zero-length (short) packet without
+                // writing the duplicate payload to guest memory. NAK/STALL
+                // below are unaffected: no data packet was exchanged, so the
+                // toggle must not move.
+                if endpoint != 0
+                    && data_toggle != ctx.toggles.expected(dev_addr, endpoint, true)
+                {
+                    ctx.toggles.set(dev_addr, endpoint, true, data_toggle);
+                    complete_td(&mut *ctx.mem, &mut *ctx.usbsts, td_addr, status, 0, false);
+                    if status & TD_CTRL_IOC != 0 {
+                        *ctx.usbsts |= USBSTS_USBINT;
+                        *ctx.usbint_causes |= USBINT_CAUSE_IOC;
+                    }
+                    let stop = status & TD_CTRL_SPD != 0;
+                    if stop {
+                        *ctx.usbsts |= USBSTS_USBINT;
+                        *ctx.usbint_causes |= USBINT_CAUSE_SHORT_PACKET;
+                    }
+                    return TdProgress::Advanced { next_link, stop };
+                }
+                if endpoint != 0 {
+                    ctx.toggles.flip(dev_addr, endpoint, true);
+                }
                 if data.len() > max_len {
                     data.truncate(max_len);
                 }
@@ -583,6 +785,38 @@ fn process_single_td<M: MemoryBus + ?Sized>(
                 stop: true,
             }
         }
+    }
+}
+
+/// Reset data toggles at the USB resynchronisation points that are visible
+/// as EP0 SETUP packets (USB 2.0 sections 8.5/8.6, 9.4.1/9.4.5/9.4.7).
+///
+/// The request takes effect at the status stage, but the guest cannot use
+/// the affected endpoints before that completes, so applying the reset when
+/// the SETUP is ACKed is not guest-observable.
+fn apply_setup_toggle_resync(toggles: &mut DataToggles, dev_addr: u8, setup: &SetupPacket) {
+    const RECIPIENT_DEVICE: u8 = 0;
+    const RECIPIENT_INTERFACE: u8 = 1;
+    const RECIPIENT_ENDPOINT: u8 = 2;
+    const REQUEST_CLEAR_FEATURE: u8 = 1;
+    const REQUEST_SET_CONFIGURATION: u8 = 9;
+    const REQUEST_SET_INTERFACE: u8 = 11;
+    const FEATURE_ENDPOINT_HALT: u16 = 0;
+
+    let recipient = setup.bm_request_type & 0x1f;
+    match (recipient, setup.b_request) {
+        (RECIPIENT_DEVICE, REQUEST_SET_CONFIGURATION)
+        | (RECIPIENT_INTERFACE, REQUEST_SET_INTERFACE) => {
+            toggles.reset_device(dev_addr);
+        }
+        (RECIPIENT_ENDPOINT, REQUEST_CLEAR_FEATURE) if setup.w_value == FEATURE_ENDPOINT_HALT => {
+            let endpoint = (setup.w_index & 0x0f) as u8;
+            let is_in = setup.w_index & 0x80 != 0;
+            if endpoint != 0 {
+                toggles.reset_endpoint(dev_addr, endpoint, is_in);
+            }
+        }
+        _ => {}
     }
 }
 
