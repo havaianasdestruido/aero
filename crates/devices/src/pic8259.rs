@@ -9,94 +9,12 @@ use aero_platform::io::{IoPortBus, PortIoDevice};
 use std::cell::RefCell;
 use std::rc::Rc;
 
-pub use aero_interrupts::pic8259::{DualPic8259, MASTER_CMD, MASTER_DATA, SLAVE_CMD, SLAVE_DATA};
+pub use aero_interrupts::pic8259::{
+    DualPic8259, MASTER_CMD, MASTER_DATA, MASTER_ELCR, SLAVE_CMD, SLAVE_DATA, SLAVE_ELCR,
+};
 
-pub type SharedPic8259 = Rc<RefCell<DualPic8259>>;
-
-/// I/O-port view of a shared [`DualPic8259`].
-///
-/// `IoPortBus` maps one port to one device instance. A real PIC responds to
-/// four ports, so the common pattern is to share the PIC behind `Rc<RefCell<_>>`
-/// and register four `Pic8259Port` instances.
-pub struct Pic8259Port {
-    pic: SharedPic8259,
-    port: u16,
-}
-
-impl Pic8259Port {
-    pub fn new(pic: SharedPic8259, port: u16) -> Self {
-        Self { pic, port }
-    }
-}
-
-impl PortIoDevice for Pic8259Port {
-    fn read(&mut self, port: u16, size: u8) -> u32 {
-        if size == 0 {
-            return 0;
-        }
-        debug_assert_eq!(port, self.port);
-        let pic = self.pic.borrow();
-        match size {
-            1 => u32::from(pic.port_read_u8(port)),
-            2 => {
-                let lo = pic.port_read_u8(port) as u16;
-                let hi = pic.port_read_u8(port.wrapping_add(1)) as u16;
-                u32::from(lo | (hi << 8))
-            }
-            4 => {
-                let b0 = pic.port_read_u8(port);
-                let b1 = pic.port_read_u8(port.wrapping_add(1));
-                let b2 = pic.port_read_u8(port.wrapping_add(2));
-                let b3 = pic.port_read_u8(port.wrapping_add(3));
-                u32::from_le_bytes([b0, b1, b2, b3])
-            }
-            _ => u32::from(pic.port_read_u8(port)),
-        }
-    }
-
-    fn write(&mut self, port: u16, size: u8, value: u32) {
-        if size == 0 {
-            return;
-        }
-        debug_assert_eq!(port, self.port);
-        let mut pic = self.pic.borrow_mut();
-        match size {
-            1 => pic.port_write_u8(port, value as u8),
-            2 => {
-                let [b0, b1] = (value as u16).to_le_bytes();
-                pic.port_write_u8(port, b0);
-                pic.port_write_u8(port.wrapping_add(1), b1);
-            }
-            4 => {
-                let [b0, b1, b2, b3] = value.to_le_bytes();
-                pic.port_write_u8(port, b0);
-                pic.port_write_u8(port.wrapping_add(1), b1);
-                pic.port_write_u8(port.wrapping_add(2), b2);
-                pic.port_write_u8(port.wrapping_add(3), b3);
-            }
-            _ => pic.port_write_u8(port, value as u8),
-        }
-    }
-}
-
-/// Convenience helper to register a dual PIC on an [`IoPortBus`].
-pub fn register_pic8259(bus: &mut IoPortBus, pic: SharedPic8259) {
-    bus.register(
-        MASTER_CMD,
-        Box::new(Pic8259Port::new(pic.clone(), MASTER_CMD)),
-    );
-    bus.register(
-        MASTER_DATA,
-        Box::new(Pic8259Port::new(pic.clone(), MASTER_DATA)),
-    );
-    bus.register(
-        SLAVE_CMD,
-        Box::new(Pic8259Port::new(pic.clone(), SLAVE_CMD)),
-    );
-    bus.register(SLAVE_DATA, Box::new(Pic8259Port::new(pic, SLAVE_DATA)));
-}
-
-/// Registers the legacy PIC I/O ports on an [`IoPortBus`], backed by a [`PlatformInterrupts`].
+/// Registers the legacy PIC I/O ports (including ELCR @ 0x4D0/0x4D1) on an
+/// [`IoPortBus`], backed by a [`PlatformInterrupts`].
 ///
 /// This is the "machine wiring" helper used by the PC platform builder: it ensures that guest
 /// accesses to ports 0x20/0x21/0xA0/0xA1 update the same PIC state queried by
@@ -184,7 +102,15 @@ pub fn register_pic8259_on_platform_interrupts(
     );
     bus.register(
         SLAVE_DATA,
-        Box::new(PlatformPicPort::new(interrupts, SLAVE_DATA)),
+        Box::new(PlatformPicPort::new(interrupts.clone(), SLAVE_DATA)),
+    );
+    bus.register(
+        MASTER_ELCR,
+        Box::new(PlatformPicPort::new(interrupts.clone(), MASTER_ELCR)),
+    );
+    bus.register(
+        SLAVE_ELCR,
+        Box::new(PlatformPicPort::new(interrupts, SLAVE_ELCR)),
     );
 }
 
@@ -380,9 +306,9 @@ mod tests {
 
     #[test]
     fn ioportbus_word_accesses_span_command_and_data_ports() {
-        let pic = Rc::new(RefCell::new(DualPic8259::new()));
+        let interrupts = Rc::new(RefCell::new(PlatformInterrupts::new()));
         let mut bus = IoPortBus::new();
-        register_pic8259(&mut bus, pic.clone());
+        register_pic8259_on_platform_interrupts(&mut bus, interrupts.clone());
 
         // Initialize via the bus to ensure the port device wrapper behaves like the real hardware.
         bus.write_u8(MASTER_CMD, 0x11);
@@ -396,8 +322,14 @@ mod tests {
         assert_eq!(bus.read_u8(MASTER_DATA), 0xAA);
 
         // Reading a 16-bit word from 0x20 should return (data_port << 8) | command_port.
-        pic.borrow_mut().raise_irq(0);
+        interrupts.borrow_mut().pic_mut().raise_irq(0);
         let v = bus.read(MASTER_CMD, 2) as u16;
         assert_eq!(v, 0xAA01);
+
+        // ELCR ports are registered and apply the chipset reserved-bit masks.
+        bus.write_u8(MASTER_ELCR, 0xFF);
+        bus.write_u8(SLAVE_ELCR, 0xFF);
+        assert_eq!(bus.read_u8(MASTER_ELCR), 0xF8);
+        assert_eq!(bus.read_u8(SLAVE_ELCR), 0xDE);
     }
 }

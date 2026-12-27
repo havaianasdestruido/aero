@@ -10,6 +10,8 @@
 //! bringup:
 //!
 //! - ICW1-ICW4 initialization (vector base, cascade wiring).
+//! - ELCR (edge/level control registers @ 0x4D0/0x4D1) per-IRQ trigger
+//!   selection, as in PC chipsets with an integrated dual 8259A.
 //! - OCW1 IMR reads/writes.
 //! - OCW2 (specific + non-specific EOI).
 //! - OCW3 selection of IRR/ISR reads.
@@ -36,6 +38,15 @@ pub const MASTER_CMD: u16 = 0x20;
 pub const MASTER_DATA: u16 = 0x21;
 pub const SLAVE_CMD: u16 = 0xA0;
 pub const SLAVE_DATA: u16 = 0xA1;
+/// Edge/level control register for the master PIC (IRQ0-7).
+pub const MASTER_ELCR: u16 = 0x4D0;
+/// Edge/level control register for the slave PIC (IRQ8-15).
+pub const SLAVE_ELCR: u16 = 0x4D1;
+/// ELCR bits that are writable on PC chipsets. IRQ0/1/2 (timer, keyboard,
+/// cascade) are edge-only, so master bits 0-2 read as zero.
+const MASTER_ELCR_MASK: u8 = 0xF8;
+/// IRQ8 (RTC) and IRQ13 are edge-only: slave bits 0 and 5 read as zero.
+const SLAVE_ELCR_MASK: u8 = 0xDE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InitState {
@@ -66,8 +77,12 @@ struct Pic8259 {
     /// If true, read from command port returns ISR; otherwise IRR (OCW3).
     read_isr: bool,
 
-    /// ICW1: 0=edge triggered, 1=level triggered.
+    /// ICW1: 0=edge triggered, 1=level triggered (whole PIC).
     level_triggered: bool,
+
+    /// ELCR: per-IRQ level-trigger selection (1=level, 0=edge). Chipset
+    /// state, not cleared by an ICW1 initialization sequence.
+    elcr: u8,
 
     /// ICW4: automatic EOI.
     auto_eoi: bool,
@@ -101,6 +116,7 @@ impl Pic8259 {
             icw3: 0,
             read_isr: false,
             level_triggered: false,
+            elcr: 0,
             auto_eoi: false,
             single: true,
             init_state: InitState::None,
@@ -182,9 +198,7 @@ impl Pic8259 {
                 }
             }
 
-            if self.level_triggered {
-                self.refresh_level_triggered_irr();
-            }
+            self.refresh_level_triggered_irr();
             return;
         }
 
@@ -227,30 +241,31 @@ impl Pic8259 {
         }
     }
 
+    /// Whether `irq` is level-triggered: ICW1.LTIM selects level mode for
+    /// the whole PIC, ELCR selects it per line.
+    fn irq_level_triggered(&self, irq: u8) -> bool {
+        self.level_triggered || (self.elcr & (1u8 << irq)) != 0
+    }
+
     fn set_irq_level(&mut self, irq: u8, level: bool) {
         let mask = 1u8 << irq;
         if level {
-            if (self.line_level & mask) == 0 {
-                // Rising edge
-                if !self.level_triggered {
-                    self.irr |= mask;
-                }
+            if (self.line_level & mask) == 0 && !self.irq_level_triggered(irq) {
+                // Rising edge on an edge-triggered line latches the request.
+                self.irr |= mask;
             }
             self.line_level |= mask;
-            if self.level_triggered {
-                self.refresh_level_triggered_irr();
-            }
         } else {
             self.line_level &= !mask;
-            if self.level_triggered {
-                self.refresh_level_triggered_irr();
-            }
         }
+        self.refresh_level_triggered_irr();
     }
 
     fn refresh_level_triggered_irr(&mut self) {
-        self.irr |= self.line_level & !self.isr;
-        self.irr &= self.line_level | self.isr;
+        // Level-triggered lines track the physical line (suppressed while
+        // in service); edge-triggered IRR bits are latched and untouched.
+        let level_mask = if self.level_triggered { 0xFF } else { self.elcr };
+        self.irr = (self.irr & !level_mask) | (self.line_level & level_mask & !self.isr);
     }
 
     fn pending_irq_with_extra_irr(&self, extra_irr: u8) -> Option<u8> {
@@ -291,9 +306,7 @@ impl Pic8259 {
             self.isr |= mask;
         }
 
-        if self.level_triggered {
-            self.refresh_level_triggered_irr();
-        }
+        self.refresh_level_triggered_irr();
         true
     }
 
@@ -302,9 +315,7 @@ impl Pic8259 {
             return;
         }
         self.isr |= 1u8 << irq;
-        if self.level_triggered {
-            self.refresh_level_triggered_irr();
-        }
+        self.refresh_level_triggered_irr();
     }
 }
 
@@ -447,6 +458,8 @@ impl DualPic8259 {
             MASTER_DATA => self.master.data_read(),
             SLAVE_CMD => self.slave.command_read(),
             SLAVE_DATA => self.slave.data_read(),
+            MASTER_ELCR => self.master.elcr & MASTER_ELCR_MASK,
+            SLAVE_ELCR => self.slave.elcr & SLAVE_ELCR_MASK,
             _ => 0xFF,
         }
     }
@@ -457,6 +470,14 @@ impl DualPic8259 {
             MASTER_DATA => self.master.write_data(val),
             SLAVE_CMD => self.slave.write_command(val),
             SLAVE_DATA => self.slave.write_data(val),
+            MASTER_ELCR => {
+                self.master.elcr = val & MASTER_ELCR_MASK;
+                self.master.refresh_level_triggered_irr();
+            }
+            SLAVE_ELCR => {
+                self.slave.elcr = val & SLAVE_ELCR_MASK;
+                self.slave.refresh_level_triggered_irr();
+            }
             _ => {}
         }
     }
@@ -475,6 +496,8 @@ impl IoSnapshot for DualPic8259 {
     fn save_state(&self) -> Vec<u8> {
         const TAG_MASTER: u16 = 1;
         const TAG_SLAVE: u16 = 2;
+        const TAG_MASTER_ELCR: u16 = 3;
+        const TAG_SLAVE_ELCR: u16 = 4;
 
         fn encode_pic(pic: &Pic8259) -> Vec<u8> {
             let init_state = match pic.init_state {
@@ -504,12 +527,16 @@ impl IoSnapshot for DualPic8259 {
         let mut w = SnapshotWriter::new(Self::DEVICE_ID, Self::DEVICE_VERSION);
         w.field_bytes(TAG_MASTER, encode_pic(&self.master));
         w.field_bytes(TAG_SLAVE, encode_pic(&self.slave));
+        w.field_u8(TAG_MASTER_ELCR, self.master.elcr);
+        w.field_u8(TAG_SLAVE_ELCR, self.slave.elcr);
         w.finish()
     }
 
     fn load_state(&mut self, bytes: &[u8]) -> SnapshotResult<()> {
         const TAG_MASTER: u16 = 1;
         const TAG_SLAVE: u16 = 2;
+        const TAG_MASTER_ELCR: u16 = 3;
+        const TAG_SLAVE_ELCR: u16 = 4;
 
         fn decode_pic(pic: &mut Pic8259, buf: &[u8]) -> SnapshotResult<()> {
             let mut d = Decoder::new(buf);
@@ -549,6 +576,12 @@ impl IoSnapshot for DualPic8259 {
         if let Some(buf) = r.bytes(TAG_SLAVE) {
             decode_pic(&mut self.slave, buf)?;
         }
+        if let Some(elcr) = r.u8(TAG_MASTER_ELCR)? {
+            self.master.elcr = elcr & MASTER_ELCR_MASK;
+        }
+        if let Some(elcr) = r.u8(TAG_SLAVE_ELCR)? {
+            self.slave.elcr = elcr & SLAVE_ELCR_MASK;
+        }
 
         Ok(())
     }
@@ -584,5 +617,50 @@ mod tests {
 
         pic.raise_irq(8);
         assert_eq!(pic.get_pending_vector(), Some(0x28));
+    }
+
+    #[test]
+    fn elcr_selects_level_trigger_per_irq() {
+        let mut pic = DualPic8259::new();
+        init_legacy_pc(&mut pic); // ICW1.LTIM=0 (edge) for both PICs
+
+        // IRQ3 level-triggered via ELCR; reserved bits 0-2 read back zero.
+        pic.port_write_u8(MASTER_ELCR, 0xFF);
+        assert_eq!(pic.port_read_u8(MASTER_ELCR), MASTER_ELCR_MASK);
+
+        // Level line withdrawn before INTA: request disappears (spurious).
+        pic.raise_irq(3);
+        assert_eq!(pic.get_pending_vector(), Some(0x23));
+        pic.lower_irq(3);
+        assert_eq!(pic.get_pending_vector(), None);
+
+        // Still asserted after EOI: level line re-requests immediately.
+        pic.raise_irq(3);
+        assert_eq!(pic.acknowledge(0x23), Some(3));
+        pic.port_write_u8(MASTER_CMD, 0x20); // non-specific EOI
+        assert_eq!(pic.get_pending_vector(), Some(0x23));
+        pic.lower_irq(3);
+        assert_eq!(pic.get_pending_vector(), None);
+
+        // IRQ1 stays edge-triggered: request latches even after the line drops.
+        pic.raise_irq(1);
+        pic.lower_irq(1);
+        assert_eq!(pic.get_pending_vector(), Some(0x21));
+    }
+
+    #[test]
+    fn elcr_slave_mask_and_level_line() {
+        let mut pic = DualPic8259::new();
+        init_legacy_pc(&mut pic);
+
+        // IRQ8/IRQ13 are edge-only on PC chipsets.
+        pic.port_write_u8(SLAVE_ELCR, 0xFF);
+        assert_eq!(pic.port_read_u8(SLAVE_ELCR), SLAVE_ELCR_MASK);
+
+        // IRQ11 (slave line 3) is level-triggered through the cascade.
+        pic.raise_irq(11);
+        assert_eq!(pic.get_pending_vector(), Some(0x2B));
+        pic.lower_irq(11);
+        assert_eq!(pic.get_pending_vector(), None);
     }
 }
