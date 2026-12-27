@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 
 use aero_x86::{DecodedInst, Mnemonic, Register};
 
+use crate::descriptors::{Descriptor, SegmentDescriptor};
 use crate::exception::Exception as CpuException;
 use crate::exceptions::{Exception, InterruptSource, PendingEvent};
 use crate::linear_mem::{
@@ -18,8 +19,8 @@ use crate::linear_mem::{
 };
 use crate::mem::CpuBus;
 use crate::state::{
-    self, gpr, CpuMode, RFLAGS_IF, RFLAGS_IOPL_MASK, RFLAGS_OF, RFLAGS_RESERVED1, RFLAGS_TF,
-    RFLAGS_VIF, RFLAGS_VIP, RFLAGS_VM,
+    self, gpr, CpuMode, CR0_PE, CR0_PG, CR4_PAE, EFER_LMA, EFER_LME, RFLAGS_IF, RFLAGS_IOPL_MASK,
+    RFLAGS_OF, RFLAGS_RESERVED1, RFLAGS_TF, RFLAGS_VIF, RFLAGS_VIP, RFLAGS_VM,
 };
 use crate::time::TimeSource;
 
@@ -220,6 +221,98 @@ fn with_supervisor_access<B: CpuBus, R>(
     state.segments.cs.selector = old_cs;
     bus.sync(state);
     res
+}
+
+/// Whether IA-32e mode is active, regardless of the current CS.L bit.
+///
+/// [`CpuMode`] only distinguishes 64-bit code (`Long`, CS.L=1) from legacy
+/// protected code (`Protected`); compatibility mode (IA-32e active, CS.L=0)
+/// is classified as `Protected`. Interrupt/exception delivery must not use
+/// that coarse classification: in compatibility mode the processor still
+/// reads 16-byte IDT gates and pushes the 64-bit SS:RSP/RFLAGS/CS/RIP frame
+/// (Intel SDM Vol. 3, "Interrupt and Exception Handling in 64-Bit Mode").
+fn ia32e_active(state: &state::CpuState) -> bool {
+    (state.control.cr0 & CR0_PE) != 0
+        && ((state.msr.efer & EFER_LMA) != 0
+            || ((state.msr.efer & EFER_LME) != 0
+                && (state.control.cr0 & CR0_PG) != 0
+                && (state.control.cr4 & CR4_PAE) != 0))
+}
+
+/// Read the code-segment descriptor for `selector` from the GDT/LDT.
+///
+/// Returns `None` when the selector does not reference a present code
+/// segment (null/system/data/not-present descriptor, selector beyond the
+/// table limit, or an unreadable table). Callers fall back to the historic
+/// selector-only load in that case: synthetic test setups that never
+/// installed a GDT keep working, while a real guest (which always has one)
+/// gets the architectural descriptor-cache load. Turning the fallback into
+/// #GP/#NP is a separate, wider change.
+fn read_cs_descriptor<B: CpuBus>(
+    bus: &mut B,
+    state: &mut state::CpuState,
+    selector: u16,
+) -> Option<SegmentDescriptor> {
+    if selector >> 3 == 0 {
+        return None;
+    }
+    match state.read_descriptor_8(bus, selector) {
+        Ok(Descriptor::Segment(desc)) if desc.attrs.is_code() && desc.attrs.present => Some(desc),
+        _ => None,
+    }
+}
+
+/// Read the data-segment descriptor for `selector` (for SS on return to
+/// compatibility mode, where the SS base/limit become effective again).
+/// Same best-effort contract as [`read_cs_descriptor`].
+fn read_ss_descriptor<B: CpuBus>(
+    bus: &mut B,
+    state: &mut state::CpuState,
+    selector: u16,
+) -> Option<SegmentDescriptor> {
+    if selector >> 3 == 0 {
+        return None;
+    }
+    match state.read_descriptor_8(bus, selector) {
+        Ok(Descriptor::Segment(desc))
+            if desc.attrs.is_data() && desc.attrs.data_writable() && desc.attrs.present =>
+        {
+            Some(desc)
+        }
+        _ => None,
+    }
+}
+
+/// Load CS with `selector`, including the hidden descriptor cache
+/// (base/limit/access rights) when `desc` was resolved by
+/// [`read_cs_descriptor`], and recompute the coarse CPU mode from the new
+/// CS.L/CS.D bits. Without this, delivery into a 64-bit handler from
+/// compatibility mode (or an IRET back to a 32-bit segment) left the stale
+/// cache in place, so the CPU kept executing with the previous segment's
+/// bitness, base and limit.
+fn load_cs(state: &mut state::CpuState, selector: u16, desc: Option<SegmentDescriptor>) {
+    state.segments.cs.selector = selector;
+    if let Some(desc) = desc {
+        state.segments.cs.base = desc.base;
+        state.segments.cs.limit = desc.limit;
+        state.segments.cs.access = desc.attrs.encode_access_rights();
+        // Recompute the coarse mode from the new CS.L bit. Deliberately not
+        // `update_mode()`: that derives the mode from CR0/CR4/EFER and would
+        // clobber synthetic states that set `mode` directly without
+        // programming the control registers. When IA-32e is architecturally
+        // active, CS.L alone selects 64-bit vs compatibility mode; in legacy
+        // protected mode the mode stays `Protected`.
+        if ia32e_active(state) {
+            state.msr.efer |= EFER_LMA;
+            state.mode = if desc.attrs.long {
+                CpuMode::Long
+            } else {
+                CpuMode::Protected
+            };
+        } else if state.mode == CpuMode::Long && !desc.attrs.long {
+            state.mode = CpuMode::Protected;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -838,6 +931,12 @@ pub fn iret<B: CpuBus>(
             iret_protected(state, bus, pending, saved_rip, stack_switched)?,
             true,
         ),
+        (_, Some(InterruptFrame::Long64 { stack_switched })) if ia32e_active(state) => {
+            // Compatibility mode: the interrupted code was 32-bit, but the
+            // frame on the stack is the 64-bit IA-32e frame, so the return
+            // must pop it with IRETQ semantics.
+            (iret_long(state, bus, pending, saved_rip, stack_switched)?, true)
+        }
         (_, Some(InterruptFrame::Long64 { .. })) => {
             // Bookkeeping says long frame but CPU is not in long mode — treat as empty.
             return deliver_exception(
@@ -977,6 +1076,11 @@ fn deliver_vector<B: CpuBus>(
     match state.mode {
         CpuMode::Real | CpuMode::Vm86 => {
             deliver_real_mode(bus, state, pending, delivery.vector, delivery.saved_rip)
+        }
+        // Compatibility mode (IA-32e active, CS.L=0) is classified as
+        // `Protected`, but delivery still uses the 64-bit IDT and frame.
+        CpuMode::Protected if ia32e_active(state) => {
+            deliver_long_mode(bus, state, pending, delivery)
         }
         CpuMode::Protected => deliver_protected_mode(bus, state, pending, delivery),
         CpuMode::Long => deliver_long_mode(bus, state, pending, delivery),
@@ -1135,6 +1239,10 @@ fn deliver_protected_mode<B: CpuBus>(
     let old_ss = state.segments.ss.selector;
     let old_esp = state.read_gpr32(gpr::RSP);
 
+    // Resolve the handler CS descriptor before touching the stack so the
+    // descriptor cache can be loaded together with the selector below.
+    let cs_desc = read_cs_descriptor(bus, state, gate.selector);
+
     if new_cpl < current_cpl {
         let (new_ss_raw, new_esp) = match with_supervisor_access(bus, state, |bus, state| {
             tss32_stack_for_cpl(bus, state, new_cpl)
@@ -1150,7 +1258,7 @@ fn deliver_protected_mode<B: CpuBus>(
 
         // Switch to the handler's privilege level before touching the new stack
         // so paging permission checks observe the updated CPL.
-        state.segments.cs.selector = gate.selector;
+        load_cs(state, gate.selector, cs_desc);
         bus.sync(state);
 
         // Push old SS:ESP on the new stack.
@@ -1207,7 +1315,7 @@ fn deliver_protected_mode<B: CpuBus>(
     new_flags |= RFLAGS_RESERVED1;
     state.set_rflags(new_flags);
 
-    state.segments.cs.selector = gate.selector;
+    load_cs(state, gate.selector, cs_desc);
     state.set_ip(gate.offset as u64);
 
     pending.push_interrupt_frame(InterruptFrame::Protected32 { stack_switched })
@@ -1279,6 +1387,12 @@ fn deliver_long_mode<B: CpuBus>(
     let old_rsp = state.read_gpr64(gpr::RSP);
     let old_ss = state.segments.ss.selector;
 
+    // Resolve the handler CS descriptor before touching the stack so the
+    // descriptor cache can be loaded together with the selector below.
+    // This is what transitions compatibility-mode code into the 64-bit
+    // handler (CS.L=1) instead of leaving the stale 32-bit cache in place.
+    let cs_desc = read_cs_descriptor(bus, state, gate.selector);
+
     let mut used_ist = false;
     if gate.ist != 0 {
         used_ist = true;
@@ -1345,7 +1459,7 @@ fn deliver_long_mode<B: CpuBus>(
     if new_cpl < current_cpl {
         // Switch to the handler's privilege level before touching the new stack
         // so paging permission checks observe the updated CPL.
-        state.segments.cs.selector = gate.selector;
+        load_cs(state, gate.selector, cs_desc);
         bus.sync(state);
     }
 
@@ -1403,7 +1517,7 @@ fn deliver_long_mode<B: CpuBus>(
     new_flags |= RFLAGS_RESERVED1;
     state.set_rflags(new_flags);
 
-    state.segments.cs.selector = gate.selector;
+    load_cs(state, gate.selector, cs_desc);
     state.set_ip(gate.offset);
 
     // Always true for long-mode frames now (SS:RSP always present); keep the
@@ -1520,7 +1634,10 @@ fn iret_protected<B: CpuBus>(
         (None, None)
     };
 
-    state.segments.cs.selector = new_cs;
+    // Load the return CS descriptor cache (base/limit/D-bit), not just the
+    // selector, so execution resumes with the target segment's properties.
+    let cs_desc = read_cs_descriptor(bus, state, new_cs);
+    load_cs(state, new_cs, cs_desc);
     state.set_ip(new_eip);
 
     let cur = state.rflags();
@@ -1638,7 +1755,11 @@ fn iret_long<B: CpuBus>(
         return Ok(IretOutcome::ExceptionDelivered);
     }
 
-    state.segments.cs.selector = new_cs;
+    // Load the return CS descriptor cache (base/limit/L-bit), not just the
+    // selector: returning to compatibility mode must restore the 32-bit
+    // segment (and mode), and returning to 64-bit code must restore CS.L.
+    let cs_desc = read_cs_descriptor(bus, state, new_cs);
+    load_cs(state, new_cs, cs_desc);
     state.set_ip(new_rip);
 
     let cur = state.rflags();
@@ -1678,6 +1799,18 @@ fn iret_long<B: CpuBus>(
         state.segments.ss.selector = new_ss;
         state.segments.ss.base = 0;
         state.segments.ss.access &= !state::SEG_ACCESS_UNUSABLE;
+    } else if ia32e_active(state) {
+        // Returning to compatibility mode: SS base/limit/B-bit are effective
+        // again, so reload the descriptor cache when one is available.
+        state.segments.ss.selector = new_ss;
+        if let Some(desc) = read_ss_descriptor(bus, state, new_ss) {
+            state.segments.ss.base = desc.base;
+            state.segments.ss.limit = desc.limit;
+            state.segments.ss.access = desc.attrs.encode_access_rights();
+        } else {
+            state.segments.ss.base = 0;
+            state.segments.ss.access &= !state::SEG_ACCESS_UNUSABLE;
+        }
     } else {
         state.segments.ss.selector = new_ss;
     }

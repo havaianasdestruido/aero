@@ -626,11 +626,14 @@ fn exec_div<B: CpuBus>(
         Mnemonic::Idiv => {
             match bits {
                 8 => {
-                    let dividend = state.read_reg(Register::AX) as u16 as i16;
-                    let div = divisor as u8 as i8 as i16;
+                    // Widen to i32 (like the wider forms below) before dividing:
+                    // AX = i16::MIN with divisor -1 must raise #DE for quotient
+                    // overflow, but `i16::MIN / -1` panics the host instead.
+                    let dividend = state.read_reg(Register::AX) as u16 as i16 as i32;
+                    let div = divisor as u8 as i8 as i32;
                     let q = dividend / div;
                     let r = dividend % div;
-                    if q < i8::MIN as i16 || q > i8::MAX as i16 {
+                    if q < i8::MIN as i32 || q > i8::MAX as i32 {
                         return Err(Exception::DivideError);
                     }
                     state.write_reg(Register::AL, (q as i8 as u8) as u64);

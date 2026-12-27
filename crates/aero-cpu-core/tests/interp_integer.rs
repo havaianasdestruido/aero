@@ -283,3 +283,29 @@ fn fuzz_lite_no_panics() {
     }
     panic!("did not halt");
 }
+
+#[test]
+fn idiv8_min_dividend_by_minus_one_raises_de_instead_of_panicking() {
+    // idiv cl (F6 F9) with AX = i16::MIN and CL = -1: the quotient 32768
+    // does not fit in AL, so hardware raises #DE. Computing this in i16
+    // (`i16::MIN / -1`) used to panic the host emulator instead.
+    let code = [0xF6, 0xF9, 0xF4]; // idiv cl; hlt
+    let mut bus = FlatTestBus::new(0x1000);
+    bus.load(0, &code);
+    let mut state = CpuState::new(CpuMode::Bit32);
+    state.set_rip(0);
+    state.write_reg(Register::AX, 0x8000);
+    state.write_reg(Register::CL, 0xFF);
+
+    let res = run_batch(&mut state, &mut bus, 1);
+    assert!(
+        matches!(
+            res.exit,
+            BatchExit::Exception(aero_cpu_core::Exception::DivideError)
+        ),
+        "expected #DE, got {:?}",
+        res.exit
+    );
+    // Faulting instruction must not commit a quotient/remainder.
+    assert_eq!(state.read_reg(Register::AX), 0x8000);
+}

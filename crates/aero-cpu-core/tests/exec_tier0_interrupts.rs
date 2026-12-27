@@ -1,6 +1,8 @@
 use aero_cpu_core::exec::{ExecCpu, Interpreter, Tier0Interpreter, Vcpu};
 use aero_cpu_core::mem::{CpuBus, FlatTestBus};
-use aero_cpu_core::state::{gpr, CpuMode, RFLAGS_IF, SEG_ACCESS_PRESENT};
+use aero_cpu_core::state::{
+    gpr, CpuMode, CR0_PE, CR0_PG, CR4_PAE, EFER_LMA, EFER_LME, RFLAGS_IF, SEG_ACCESS_PRESENT,
+};
 use aero_x86::Register;
 
 #[allow(clippy::too_many_arguments)]
@@ -786,4 +788,90 @@ fn tier0_executes_int_iretq_cpl3_to_cpl0_stack_switch() {
     assert_ne!(cpu.bus.read_u64(frame_base + 16).unwrap() & RFLAGS_IF, 0); // saved RFLAGS
     assert_eq!(cpu.bus.read_u64(frame_base + 24).unwrap(), 0x7000); // old RSP
     assert_eq!(cpu.bus.read_u64(frame_base + 32).unwrap(), 0x2B); // old SS
+}
+
+/// Compatibility mode (IA-32e active, CS.L=0) must deliver interrupts through
+/// the 64-bit IDT with the 64-bit frame, load the handler CS descriptor
+/// (entering 64-bit mode), and IRETQ must restore the 32-bit CS descriptor
+/// and compatibility mode. Regression test: delivery used to follow the
+/// coarse `CpuMode::Protected` classification (32-bit gate/frame) and only
+/// the CS selector was written, leaving the stale descriptor cache.
+#[test]
+fn compat_mode_interrupt_uses_64bit_gate_frame_and_cs_descriptor() {
+    let mut bus = FlatTestBus::new(0x40000);
+
+    let gdt_base = 0x0800u64;
+    let idt_base = 0x2000u64;
+    let code_base = 0x1000u64;
+    let handler = 0x3000u64;
+    let tss_base = 0x10000u64;
+
+    // GDT: null, kernel code64, kernel data, user code32 (compat), user data.
+    let code64 = make_descriptor(0, 0xFFFFF, 0xA, true, 0, true, false, true, false, true);
+    let data0 = make_descriptor(0, 0xFFFFF, 0x2, true, 0, true, false, false, true, true);
+    let code32 = make_descriptor(0, 0xFFFFF, 0xA, true, 3, true, false, false, true, true);
+    let data3 = make_descriptor(0, 0xFFFFF, 0x2, true, 3, true, false, false, true, true);
+    setup_gdt(&mut bus, gdt_base, &[0, code64, data0, code32, data3]);
+
+    // Handler: iretq.
+    bus.load(handler, &[0x48, 0xCF]);
+    bus.load(code_base, &[0x90]); // interrupted compat code: nop
+    write_idt_gate64(&mut bus, idt_base, 0x20, 0x08, handler, 0, 0x8E);
+
+    let mut cpu = Vcpu::new_with_mode(CpuMode::Protected, bus);
+    cpu.cpu.state.tables.gdtr.base = gdt_base;
+    cpu.cpu.state.tables.gdtr.limit = (5 * 8 - 1) as u16;
+    cpu.cpu.state.tables.idtr.base = idt_base;
+    cpu.cpu.state.tables.idtr.limit = 0x0FFF;
+    // IA-32e active with a 32-bit CS: compatibility mode.
+    cpu.cpu.state.control.cr0 = CR0_PE | CR0_PG;
+    cpu.cpu.state.control.cr4 = CR4_PAE;
+    cpu.cpu.state.msr.efer = EFER_LME | EFER_LMA;
+    cpu.cpu.state.segments.cs.selector = 0x1B; // user code32, CPL3
+    cpu.cpu.state.segments.ss.selector = 0x23; // user data
+    cpu.cpu.state.segments.cs.base = 0;
+    cpu.cpu.state.segments.ss.base = 0;
+    cpu.cpu.state.write_gpr64(gpr::RSP, 0x7000);
+    cpu.cpu.state.set_rflags(0x202); // IF=1
+    cpu.cpu.state.set_rip(code_base);
+
+    cpu.cpu.state.tables.tr.selector = 0x28;
+    cpu.cpu.state.tables.tr.base = tss_base;
+    cpu.cpu.state.tables.tr.limit = 0x67;
+    cpu.cpu.state.tables.tr.access = SEG_ACCESS_PRESENT | 0x9;
+    cpu.bus.write_u64(tss_base + 4, 0x9000).unwrap(); // RSP0
+
+    cpu.cpu.pending.inject_external_interrupt(0x20);
+    assert!(cpu.maybe_deliver_interrupt());
+    assert!(cpu.exit.is_none(), "unexpected CPU exit: {:?}", cpu.exit);
+
+    // Delivered via the 64-bit gate into the 64-bit handler segment.
+    assert_eq!(cpu.cpu.state.mode, CpuMode::Long);
+    assert_eq!(cpu.cpu.state.segments.cs.selector, 0x08);
+    assert!(cpu.cpu.state.segments.cs.is_long());
+    assert_eq!(cpu.cpu.state.rip(), handler);
+    assert_eq!(cpu.cpu.state.rflags() & RFLAGS_IF, 0);
+
+    // 64-bit frame on the ring-0 stack: RIP, CS, RFLAGS, old RSP, old SS.
+    let frame_base = cpu.cpu.state.read_gpr64(gpr::RSP);
+    assert_eq!(frame_base, 0x9000 - 40);
+    assert_eq!(cpu.bus.read_u64(frame_base).unwrap(), code_base);
+    assert_eq!(cpu.bus.read_u64(frame_base + 8).unwrap(), 0x1B);
+    assert_ne!(cpu.bus.read_u64(frame_base + 16).unwrap() & RFLAGS_IF, 0);
+    assert_eq!(cpu.bus.read_u64(frame_base + 24).unwrap(), 0x7000);
+    assert_eq!(cpu.bus.read_u64(frame_base + 32).unwrap(), 0x23);
+
+    // IRETQ returns to compatibility mode with the 32-bit CS descriptor.
+    // One instruction per block so execution stops right after the IRETQ.
+    let mut interp = Tier0Interpreter::new(1);
+    interp.exec_block(&mut cpu);
+    assert!(cpu.exit.is_none(), "unexpected CPU exit: {:?}", cpu.exit);
+    assert_eq!(cpu.cpu.state.mode, CpuMode::Protected);
+    assert_eq!(cpu.cpu.state.segments.cs.selector, 0x1B);
+    assert!(!cpu.cpu.state.segments.cs.is_long());
+    assert!(cpu.cpu.state.segments.cs.is_default_32bit());
+    assert_eq!(cpu.cpu.state.rip(), code_base);
+    assert_eq!(cpu.cpu.state.read_gpr64(gpr::RSP), 0x7000);
+    assert_eq!(cpu.cpu.state.segments.ss.selector, 0x23);
+    assert_ne!(cpu.cpu.state.rflags() & RFLAGS_IF, 0);
 }
