@@ -148,6 +148,11 @@ struct PortRegs {
     serr: u32,
     sact: u32,
     ci: u32,
+    /// Set when a task-file error (PxIS.TFES) stops the port. Real hardware stops
+    /// processing commands and clears PxCMD.CR while leaving PxCMD.ST for software to
+    /// clear during error recovery; no further slots run until software stops the
+    /// port (ST=0), clears TFES, and restarts it.
+    error_stopped: bool,
 }
 
 impl PortRegs {
@@ -173,6 +178,7 @@ impl PortRegs {
             serr: 0,
             sact: 0,
             ci: 0,
+            error_stopped: false,
         }
     }
 
@@ -186,8 +192,10 @@ impl PortRegs {
 
     fn update_running_bits(&mut self) {
         // We implement FR and CR as immediate reflections of FRE/ST. Real hardware has stop
-        // sequences; for synchronous emulation this approximation is sufficient.
-        let running = self.running();
+        // sequences; for synchronous emulation this approximation is sufficient. The one
+        // exception is a task-file error: the HBA stops the command list (CR=0) even
+        // though ST remains set until software clears it during error recovery.
+        let running = self.running() && !self.error_stopped;
         let fre = self.fis_receive_enabled();
 
         self.cmd &= !(PORT_CMD_FR | PORT_CMD_CR);
@@ -449,6 +457,11 @@ impl AhciController {
                 // Preserve read-only bits (FR/CR) but otherwise allow the guest to program the
                 // full PxCMD register. Windows sets bits like SUD/POD in addition to ST/FRE.
                 port.regs.cmd = val & !(PORT_CMD_FR | PORT_CMD_CR);
+                if !port.regs.running() {
+                    // Software stopping the port is the first step of TFES error
+                    // recovery; the error stop latches until then.
+                    port.regs.error_stopped = false;
+                }
                 port.regs.update_running_bits();
             }
             PORT_REG_SCTL => {
@@ -475,6 +488,8 @@ impl AhciController {
                     port.regs.ci = 0;
                     port.regs.sact = 0;
                     port.regs.is = 0;
+                    port.regs.error_stopped = false;
+                    port.regs.update_running_bits();
 
                     // Clear old SERR state, but latch a basic diagnostic bit so guests can observe
                     // that a reset event occurred. PxSERR is W1C (handled in PORT_REG_SERR).
@@ -501,6 +516,8 @@ impl AhciController {
                     port.regs.ci = 0;
                     port.regs.sact = 0;
                     port.regs.is = 0;
+                    port.regs.error_stopped = false;
+                    port.regs.update_running_bits();
                     port.regs.serr = 0;
                     // DET=4 indicates the PHY is offline.
                     port.regs.ssts = 4;
@@ -596,6 +613,11 @@ impl AhciController {
         if !port.regs.running() || !port.regs.fis_receive_enabled() {
             return;
         }
+        // A task-file error stops the port: no commands run while TFES is latched.
+        // Software must stop the port (ST=0), clear PxIS.TFES, and restart it.
+        if port.regs.error_stopped || port.regs.is & PORT_IS_TFES != 0 {
+            return;
+        }
         if port.regs.clb == 0 || port.regs.fb == 0 {
             return;
         }
@@ -611,6 +633,7 @@ impl AhciController {
             // Mark the task file as busy while we process the command.
             port.regs.tfd = u32::from(ATA_STATUS_BSY);
 
+            let mut stop_port = false;
             match process_command_slot(drive, &mut port.regs, slot, mem) {
                 Ok(()) => {}
                 Err(_) => {
@@ -620,10 +643,20 @@ impl AhciController {
                     port.regs.serr |= SERR_ERR_PROTOCOL;
                     write_d2h_fis(mem, port.regs.fb, status, ATA_ERROR_ABRT);
                     port.regs.is |= PORT_IS_DHRS | PORT_IS_TFES;
+                    // TFES stops the port: CR drops and any slots still set in PxCI
+                    // must not execute until software performs error recovery
+                    // (clear ST, clear TFES, restart). Their CI bits stay set so the
+                    // driver can see which commands did not complete.
+                    port.regs.error_stopped = true;
+                    port.regs.update_running_bits();
+                    stop_port = true;
                 }
             }
 
             port.regs.ci &= !bit;
+            if stop_port {
+                break;
+            }
         }
     }
 }
@@ -700,6 +733,8 @@ impl AhciController {
             port.regs.serr = p.serr;
             port.regs.sact = p.sact;
             port.regs.ci = p.ci;
+            // A snapshot taken with TFES latched restores a stopped port.
+            port.regs.error_stopped = p.is & PORT_IS_TFES != 0;
             port.present = p.sig != 0 || p.ssts != 0;
             port.regs.update_running_bits();
         }
@@ -2560,6 +2595,68 @@ mod tests {
         // Clearing interrupt bits should deassert the IRQ line.
         ctl.write_u32(PORT_BASE + PORT_REG_IS, PORT_IS_DHRS | PORT_IS_TFES);
         assert!(!irq.level());
+    }
+
+    #[test]
+    fn tfes_stops_port_until_software_recovers() {
+        // Regression: on a task-file error the HBA must stop the port. Slots still
+        // pending in PxCI must not execute (and CR must read 0) until software stops
+        // the port, clears TFES, and restarts it.
+        let (mut ctl, _irq, mut mem, drive) = setup_controller();
+        ctl.attach_drive(0, drive);
+
+        let clb = 0x1000;
+        let fb = 0x2000;
+        let ctba_bad = 0x3000;
+        let ctba_good = 0x4000;
+        let data_buf = 0x5000;
+
+        ctl.write_u32(PORT_BASE + PORT_REG_CLB, clb as u32);
+        ctl.write_u32(PORT_BASE + PORT_REG_CLBU, 0);
+        ctl.write_u32(PORT_BASE + PORT_REG_FB, fb as u32);
+        ctl.write_u32(PORT_BASE + PORT_REG_FBU, 0);
+        ctl.write_u32(HBA_REG_GHC, GHC_IE | GHC_AE);
+        ctl.write_u32(PORT_BASE + PORT_REG_IE, PORT_IS_DHRS | PORT_IS_TFES);
+        ctl.write_u32(PORT_BASE + PORT_REG_CMD, PORT_CMD_ST | PORT_CMD_FRE);
+
+        // Slot 0: unsupported command (aborts with TFES). Slot 1: valid IDENTIFY.
+        write_cmd_header(&mut mem, clb, 0, ctba_bad, 0, false);
+        write_cfis48(&mut mem, ctba_bad, 0x00, 0, 0);
+        write_cmd_header(&mut mem, clb, 1, ctba_good, 1, false);
+        write_cfis48(&mut mem, ctba_good, ATA_CMD_IDENTIFY, 0, 0);
+        write_prdt(&mut mem, ctba_good, 0, data_buf, SECTOR_SIZE as u32);
+
+        ctl.write_u32(PORT_BASE + PORT_REG_CI, 0b11);
+        ctl.process(&mut mem);
+
+        assert_ne!(
+            ctl.read_u32(PORT_BASE + PORT_REG_IS) & PORT_IS_TFES,
+            0,
+            "slot 0 must raise TFES"
+        );
+        // The port stopped: CR reads 0 (ST is left for software to clear) and the
+        // still-pending slot 1 neither ran nor lost its CI bit.
+        let cmd = ctl.read_u32(PORT_BASE + PORT_REG_CMD);
+        assert_ne!(cmd & PORT_CMD_ST, 0, "ST stays set for software recovery");
+        assert_eq!(cmd & PORT_CMD_CR, 0, "CR must drop when TFES stops the port");
+        assert_eq!(ctl.read_u32(PORT_BASE + PORT_REG_CI), 0b10);
+        let mut out = [0u8; SECTOR_SIZE];
+        mem.read_physical(data_buf, &mut out);
+        assert_eq!(out, [0u8; SECTOR_SIZE], "slot 1 must not execute after TFES");
+
+        // Further process() ticks must not run slot 1 while TFES is latched.
+        ctl.process(&mut mem);
+        assert_eq!(ctl.read_u32(PORT_BASE + PORT_REG_CI), 0b10);
+
+        // Error recovery: stop the port, clear TFES, restart. Slot 1 now completes.
+        ctl.write_u32(PORT_BASE + PORT_REG_CMD, PORT_CMD_FRE);
+        ctl.write_u32(PORT_BASE + PORT_REG_IS, PORT_IS_DHRS | PORT_IS_TFES);
+        ctl.write_u32(PORT_BASE + PORT_REG_CMD, PORT_CMD_ST | PORT_CMD_FRE);
+        ctl.process(&mut mem);
+
+        assert_eq!(ctl.read_u32(PORT_BASE + PORT_REG_CI), 0);
+        mem.read_physical(data_buf, &mut out);
+        assert_eq!(out[0], 0x40, "IDENTIFY data expected after recovery");
     }
 
     #[test]
