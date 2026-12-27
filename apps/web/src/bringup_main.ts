@@ -2999,7 +2999,13 @@ function renderDisksPanel(): HTMLElement {
   const createSizeGiB = el("input", { type: "number", min: "1", step: "1", value: "20" }) as HTMLInputElement;
 
   const importNameInput = el("input", { type: "text", placeholder: "Optional display name (defaults to file name)" }) as HTMLInputElement;
-  const fileInput = el("input", { type: "file", style: "display: none" }) as HTMLInputElement;
+  // Hint the picker at the formats `inferFormatFromFileName` recognizes (plus
+  // raw aliases); the worker still sniffs content, and "All files" stays available.
+  const fileInput = el("input", {
+    type: "file",
+    style: "display: none",
+    accept: ".img,.iso,.qcow2,.vhd,.aerospar,.aerosparse,.bin,.raw",
+  }) as HTMLInputElement;
   let importMode: "direct" | "convert" = "direct";
 
   const hddSelect = el("select") as HTMLSelectElement;
@@ -3308,6 +3314,30 @@ function renderDisksPanel(): HTMLElement {
       clearProgress();
 
       try {
+        if (file.size <= 0) {
+          status.textContent = "Selected file is empty; pick a disk image file.";
+          return;
+        }
+        // Pre-flight quota check, mirroring the OPFS tools import: warn before
+        // copying a multi-GB image instead of failing (or being evicted) midway.
+        // This only asks for confirmation; it never blocks the import outright,
+        // since estimates are approximate and converted images can be smaller.
+        const estimate = await getStorageEstimate();
+        if (estimate.supported && estimate.remainingBytes !== null) {
+          const safetyMarginBytes = Math.max(50 * 1024 * 1024, Math.floor(file.size * 0.05));
+          const requiredBytes = file.size + safetyMarginBytes;
+          if (estimate.remainingBytes < requiredBytes) {
+            const ok = window.confirm(
+              `Estimated remaining browser storage (${formatMaybeBytes(estimate.remainingBytes)}) is less than the recommended free space (${formatBytes(
+                requiredBytes,
+              )}) for this import.\n\nThe import may fail or the browser may evict data.\n\nContinue anyway?`,
+            );
+            if (!ok) {
+              status.textContent = "Import cancelled: not enough estimated free browser storage.";
+              return;
+            }
+          }
+        }
         const nameOverride = importNameInput.value.trim() || undefined;
         if (importMode === "convert") {
           await manager.importDiskConverted(file, {
