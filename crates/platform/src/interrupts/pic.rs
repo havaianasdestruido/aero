@@ -7,16 +7,12 @@ use aero_io_snapshot::io::state::{IoSnapshot, SnapshotResult, SnapshotVersion};
 #[derive(Debug, Clone)]
 pub struct Pic8259 {
     inner: DualPic8259,
-    master_base: u8,
-    slave_base: u8,
 }
 
 impl Pic8259 {
     pub fn new(master_base: u8, slave_base: u8) -> Self {
         let mut pic = Self {
             inner: DualPic8259::new(),
-            master_base,
-            slave_base,
         };
         pic.set_offsets(master_base, slave_base);
         pic
@@ -37,13 +33,12 @@ impl Pic8259 {
         self.inner.port_write_u8(SLAVE_DATA, slave_base);
         self.inner.port_write_u8(SLAVE_DATA, 0x02);
         self.inner.port_write_u8(SLAVE_DATA, 0x01);
-
-        self.master_base = master_base & 0xF8;
-        self.slave_base = slave_base & 0xF8;
     }
 
+    /// Current vector bases, read from the canonical model so guest ICW2
+    /// reprogramming through the I/O ports is reflected immediately.
     pub fn offsets(&self) -> (u8, u8) {
-        (self.master_base, self.slave_base)
+        self.inner.vector_bases()
     }
 
     pub fn set_masked(&mut self, irq: u8, masked: bool) {
@@ -94,14 +89,19 @@ impl Pic8259 {
     }
 
     pub fn vector_to_irq(&self, vector: u8) -> Option<u8> {
-        let master_base = self.master_base;
-        let slave_base = self.slave_base;
+        let (master_base, slave_base) = self.inner.vector_bases();
 
-        if vector >= master_base && vector < master_base.wrapping_add(8) {
-            return Some(vector.wrapping_sub(master_base));
+        // Wrapping subtraction keeps bases near the top of the vector
+        // space (e.g. 0xF8, whose range wraps past 0xFF) working: a plain
+        // `vector < base + 8` comparison matches nothing there and would
+        // turn eoi() into a no-op.
+        let master_offset = vector.wrapping_sub(master_base);
+        if master_offset < 8 {
+            return Some(master_offset);
         }
-        if vector >= slave_base && vector < slave_base.wrapping_add(8) {
-            return Some(8 + vector.wrapping_sub(slave_base));
+        let slave_offset = vector.wrapping_sub(slave_base);
+        if slave_offset < 8 {
+            return Some(8 + slave_offset);
         }
 
         None
@@ -125,10 +125,43 @@ impl IoSnapshot for Pic8259 {
     }
 
     fn load_state(&mut self, bytes: &[u8]) -> SnapshotResult<()> {
-        self.inner.load_state(bytes)?;
-        let (master, slave) = self.inner.vector_bases();
-        self.master_base = master;
-        self.slave_base = slave;
-        Ok(())
+        self.inner.load_state(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vector_to_irq_wraps_at_top_of_vector_space() {
+        let pic = Pic8259::new(0xF8, 0x28);
+        assert_eq!(pic.vector_to_irq(0xF8), Some(0));
+        assert_eq!(pic.vector_to_irq(0xFF), Some(7));
+        assert_eq!(pic.vector_to_irq(0x28), Some(8));
+        assert_eq!(pic.vector_to_irq(0x2F), Some(15));
+        assert_eq!(pic.vector_to_irq(0x30), None);
+        assert_eq!(pic.vector_to_irq(0x20), None);
+    }
+
+    #[test]
+    fn eoi_uses_guest_reprogrammed_bases() {
+        let mut pic = Pic8259::new(0x20, 0x28);
+        // Guest remaps the master to 0xF8 through the I/O ports (ICW1-4).
+        pic.port_write_u8(MASTER_CMD, 0x11);
+        pic.port_write_u8(MASTER_DATA, 0xF8);
+        pic.port_write_u8(MASTER_DATA, 0x04);
+        pic.port_write_u8(MASTER_DATA, 0x01);
+        assert_eq!(pic.offsets(), (0xF8, 0x28));
+
+        pic.raise_irq(0);
+        assert_eq!(pic.get_pending_vector(), Some(0xF8));
+        pic.acknowledge(0xF8);
+        // IRQ1 is lower priority: blocked while IRQ0 is in service...
+        pic.raise_irq(1);
+        assert_eq!(pic.get_pending_vector(), None);
+        // ...until EOI for the remapped vector clears the ISR bit.
+        pic.eoi(0xF8);
+        assert_eq!(pic.get_pending_vector(), Some(0xF9));
     }
 }

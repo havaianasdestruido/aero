@@ -23,7 +23,13 @@ const REG_IRR_BASE: u64 = 0x200;
 const REG_ICR_LOW: u64 = 0x300;
 const REG_ICR_HIGH: u64 = 0x310;
 
+const REG_LVT_CMCI: u64 = 0x2F0;
 const REG_LVT_TIMER: u64 = 0x320;
+const REG_LVT_THERMAL: u64 = 0x330;
+const REG_LVT_PERFMON: u64 = 0x340;
+const REG_LVT_LINT0: u64 = 0x350;
+const REG_LVT_LINT1: u64 = 0x360;
+const REG_LVT_ERROR: u64 = 0x370;
 const REG_INITIAL_COUNT: u64 = 0x380;
 const REG_CURRENT_COUNT: u64 = 0x390;
 const REG_DIVIDE_CONFIG: u64 = 0x3E0;
@@ -147,6 +153,18 @@ struct LapicState {
     irr: [u32; 8],
     isr: [u32; 8],
     lvt_timer: u32,
+    /// Remaining LVT entries (CMCI, thermal, perfmon, LINT0, LINT1, error).
+    /// No interrupt sources are wired to these yet, but the registers must
+    /// exist: the version register advertises max LVT entry 6, and guests
+    /// (Windows programs LINT0=ExtINT, LINT1=NMI, error LVT) read back what
+    /// they wrote to decide the LAPIC is configured. Returning 0 / dropping
+    /// writes made every entry look unmasked with vector 0.
+    lvt_cmci: u32,
+    lvt_thermal: u32,
+    lvt_perfmon: u32,
+    lvt_lint0: u32,
+    lvt_lint1: u32,
+    lvt_error: u32,
     divide_config: u32,
     initial_count: u32,
     next_timer_deadline_ns: Option<u64>,
@@ -170,6 +188,13 @@ impl LapicState {
             isr: [0; 8],
             // Mask timer by default.
             lvt_timer: 1 << 16,
+            // All other LVT entries reset masked as on real hardware.
+            lvt_cmci: 1 << 16,
+            lvt_thermal: 1 << 16,
+            lvt_perfmon: 1 << 16,
+            lvt_lint0: 1 << 16,
+            lvt_lint1: 1 << 16,
+            lvt_error: 1 << 16,
             divide_config: 0,
             initial_count: 0,
             next_timer_deadline_ns: None,
@@ -381,7 +406,13 @@ impl LapicState {
             REG_SVR => self.svr,
             REG_ICR_LOW => self.icr_low,
             REG_ICR_HIGH => self.icr_high,
+            REG_LVT_CMCI => self.lvt_cmci,
             REG_LVT_TIMER => self.lvt_timer,
+            REG_LVT_THERMAL => self.lvt_thermal,
+            REG_LVT_PERFMON => self.lvt_perfmon,
+            REG_LVT_LINT0 => self.lvt_lint0,
+            REG_LVT_LINT1 => self.lvt_lint1,
+            REG_LVT_ERROR => self.lvt_error,
             REG_INITIAL_COUNT => self.initial_count,
             REG_CURRENT_COUNT => self.current_count_at(now),
             REG_DIVIDE_CONFIG => self.divide_config,
@@ -409,7 +440,13 @@ impl LapicState {
             REG_SVR => self.svr = value,
             REG_ICR_LOW => self.icr_low = value,
             REG_ICR_HIGH => self.icr_high = value,
+            REG_LVT_CMCI => self.lvt_cmci = value,
             REG_LVT_TIMER => self.lvt_timer = value,
+            REG_LVT_THERMAL => self.lvt_thermal = value,
+            REG_LVT_PERFMON => self.lvt_perfmon = value,
+            REG_LVT_LINT0 => self.lvt_lint0 = value,
+            REG_LVT_LINT1 => self.lvt_lint1 = value,
+            REG_LVT_ERROR => self.lvt_error = value,
             REG_DIVIDE_CONFIG => self.write_divide_config(now, value),
             REG_INITIAL_COUNT => self.write_initial_count(now, value),
             _ => {}
@@ -720,6 +757,12 @@ impl LocalApic {
         const TAG_NEXT_TIMER_DEADLINE_NS: u16 = 11;
         const TAG_LDR: u16 = 12;
         const TAG_DFR: u16 = 13;
+        const TAG_LVT_CMCI: u16 = 14;
+        const TAG_LVT_THERMAL: u16 = 15;
+        const TAG_LVT_PERFMON: u16 = 16;
+        const TAG_LVT_LINT0: u16 = 17;
+        const TAG_LVT_LINT1: u16 = 18;
+        const TAG_LVT_ERROR: u16 = 19;
 
         let r = SnapshotReader::parse(bytes, <Self as IoSnapshot>::DEVICE_ID)?;
         r.ensure_device_major(<Self as IoSnapshot>::DEVICE_VERSION.major)?;
@@ -767,6 +810,24 @@ impl LocalApic {
         if let Some(lvt_timer) = r.u32(TAG_LVT_TIMER)? {
             state.lvt_timer = lvt_timer;
         }
+        if let Some(v) = r.u32(TAG_LVT_CMCI)? {
+            state.lvt_cmci = v;
+        }
+        if let Some(v) = r.u32(TAG_LVT_THERMAL)? {
+            state.lvt_thermal = v;
+        }
+        if let Some(v) = r.u32(TAG_LVT_PERFMON)? {
+            state.lvt_perfmon = v;
+        }
+        if let Some(v) = r.u32(TAG_LVT_LINT0)? {
+            state.lvt_lint0 = v;
+        }
+        if let Some(v) = r.u32(TAG_LVT_LINT1)? {
+            state.lvt_lint1 = v;
+        }
+        if let Some(v) = r.u32(TAG_LVT_ERROR)? {
+            state.lvt_error = v;
+        }
         if let Some(divide_config) = r.u32(TAG_DIVIDE_CONFIG)? {
             state.divide_config = divide_config;
         }
@@ -798,6 +859,12 @@ impl IoSnapshot for LocalApic {
         const TAG_NEXT_TIMER_DEADLINE_NS: u16 = 11;
         const TAG_LDR: u16 = 12;
         const TAG_DFR: u16 = 13;
+        const TAG_LVT_CMCI: u16 = 14;
+        const TAG_LVT_THERMAL: u16 = 15;
+        const TAG_LVT_PERFMON: u16 = 16;
+        const TAG_LVT_LINT0: u16 = 17;
+        const TAG_LVT_LINT1: u16 = 18;
+        const TAG_LVT_ERROR: u16 = 19;
 
         let state = self.state.lock().unwrap().clone();
 
@@ -830,6 +897,12 @@ impl IoSnapshot for LocalApic {
 
         w.field_u32(TAG_LDR, state.ldr);
         w.field_u32(TAG_DFR, state.dfr);
+        w.field_u32(TAG_LVT_CMCI, state.lvt_cmci);
+        w.field_u32(TAG_LVT_THERMAL, state.lvt_thermal);
+        w.field_u32(TAG_LVT_PERFMON, state.lvt_perfmon);
+        w.field_u32(TAG_LVT_LINT0, state.lvt_lint0);
+        w.field_u32(TAG_LVT_LINT1, state.lvt_lint1);
+        w.field_u32(TAG_LVT_ERROR, state.lvt_error);
 
         w.finish()
     }
@@ -1231,5 +1304,39 @@ mod tests {
                 }
             ]
         );
+    }
+
+    #[test]
+    fn lvt_entries_reset_masked_and_round_trip() {
+        let apic = LocalApic::new(0);
+        // Version register advertises max LVT entry 6 (7 entries).
+        assert_eq!((read_u32(&apic, REG_VERSION) >> 16) & 0xFF, 6);
+        for reg in [
+            REG_LVT_CMCI,
+            REG_LVT_TIMER,
+            REG_LVT_THERMAL,
+            REG_LVT_PERFMON,
+            REG_LVT_LINT0,
+            REG_LVT_LINT1,
+            REG_LVT_ERROR,
+        ] {
+            assert_eq!(read_u32(&apic, reg), 1 << 16, "reg {reg:#x} resets masked");
+        }
+
+        // Typical Windows programming: LINT0 = ExtINT, LINT1 = NMI, error vector.
+        write_u32(&apic, REG_LVT_LINT0, 0x700);
+        write_u32(&apic, REG_LVT_LINT1, 0x400);
+        write_u32(&apic, REG_LVT_ERROR, 0xFE);
+        assert_eq!(read_u32(&apic, REG_LVT_LINT0), 0x700);
+        assert_eq!(read_u32(&apic, REG_LVT_LINT1), 0x400);
+        assert_eq!(read_u32(&apic, REG_LVT_ERROR), 0xFE);
+
+        // Snapshot round-trip preserves the non-timer LVT entries.
+        let bytes = apic.save_state();
+        let restored = LocalApic::new(0);
+        restored.restore_state(&bytes).unwrap();
+        assert_eq!(read_u32(&restored, REG_LVT_LINT0), 0x700);
+        assert_eq!(read_u32(&restored, REG_LVT_LINT1), 0x400);
+        assert_eq!(read_u32(&restored, REG_LVT_ERROR), 0xFE);
     }
 }

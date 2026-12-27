@@ -683,6 +683,16 @@ impl<C: Clock> Hpet<C> {
                 self.main_counter = new;
                 self.last_update_ns = self.clock.now_ns();
                 self.remainder_fs = 0;
+                // Armed deadlines were extended into the old counter epoch.
+                // After the guest rewrites the main counter (spec: with the
+                // counter halted), a 32-bit comparator names a low-32-bit
+                // value in the *new* epoch; keeping the stale deadline
+                // fires immediately (or a full epoch late) instead.
+                for timer in &mut self.timers {
+                    if timer.armed {
+                        timer.deadline = timer.comparator_deadline(self.main_counter);
+                    }
+                }
             }
             _ if offset >= REG_TIMER0_BASE => {
                 let timer_idx = ((offset - REG_TIMER0_BASE) / TIMER_STRIDE) as usize;
@@ -972,5 +982,38 @@ mod tests {
         hpet.sync_levels_to_sink(&mut ioapic);
         assert!(!ioapic.is_asserted(2));
         assert!(ioapic.take_events().is_empty());
+    }
+
+    #[test]
+    fn main_counter_write_reextends_32bit_comparator_deadline() {
+        let clock = ManualClock::new();
+        let mut ioapic = IoApic::default();
+        let mut hpet = Hpet::new_default(clock.clone());
+
+        // Timer0: interrupt enabled, 32-bit comparator mode, comparator 0x100.
+        let cfg = hpet.mmio_read(REG_TIMER0_BASE + REG_TIMER_CONFIG, 8, &mut ioapic);
+        hpet.mmio_write(
+            REG_TIMER0_BASE + REG_TIMER_CONFIG,
+            8,
+            cfg | TIMER_CFG_INT_ENABLE | TIMER_CFG_32MODE,
+            &mut ioapic,
+        );
+        hpet.mmio_write(REG_TIMER0_BASE + REG_TIMER_COMPARATOR, 8, 0x100, &mut ioapic);
+
+        // Guest rewrites the main counter into the next 32-bit epoch while
+        // halted, then enables the HPET. The comparator low word (0x100) is
+        // still in the future and must not fire immediately.
+        hpet.mmio_write(REG_MAIN_COUNTER, 8, 0x1_0000_0000, &mut ioapic);
+        hpet.mmio_write(REG_GENERAL_CONFIG, 8, GEN_CONF_ENABLE, &mut ioapic);
+        hpet.poll(&mut ioapic);
+        assert!(ioapic.take_events().is_empty());
+
+        // 0x100 ticks at 100 ns/tick.
+        clock.advance_ns(0x100 * 100);
+        hpet.poll(&mut ioapic);
+        assert_eq!(
+            ioapic.take_events(),
+            vec![GsiEvent::Raise(2), GsiEvent::Lower(2)]
+        );
     }
 }

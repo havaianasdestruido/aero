@@ -2,7 +2,8 @@
 //!
 //! This implementation focuses on the subset required for PC BIOS / OS bringup:
 //! - Channels 0-2 on ports 0x40-0x43.
-//! - Channel 0 modes 2 (rate generator) and 3 (square wave).
+//! - Channel 0 modes 0 (interrupt on terminal count), 2 (rate generator)
+//!   and 3 (square wave); binary and BCD counting.
 //! - Lobyte/hibyte sequencing, count latching, and a simplified read-back command.
 //!
 //! Timing is deterministic: time progresses only via [`Pit8254::advance_ns`], which
@@ -140,11 +141,39 @@ impl Default for Channel {
 
 impl Channel {
     fn effective_reload(&self) -> Option<u32> {
-        if self.reload == 0 {
+        // After a control-word write the counter is stopped (null count)
+        // until a full count is loaded; the stale reload must not keep
+        // generating pulses in the meantime.
+        if self.null_count || self.reload == 0 {
             None
         } else {
             Some(self.reload)
         }
+    }
+
+    /// Counter modulus: 2^16 in binary mode, 10^4 in BCD mode.
+    fn count_modulus(&self) -> u32 {
+        if self.bcd {
+            10_000
+        } else {
+            65_536
+        }
+    }
+
+    fn encode_count(&self, value: u32) -> u16 {
+        if !self.bcd {
+            return if value == 65_536 { 0 } else { value as u16 };
+        }
+        if value >= 10_000 {
+            return 0;
+        }
+        let mut out: u16 = 0;
+        let mut v = value;
+        for shift in [0u32, 4, 8, 12] {
+            out |= ((v % 10) as u16) << shift;
+            v /= 10;
+        }
+        out
     }
 
     fn set_mode(&mut self, access_mode: AccessMode, mode_bits: u8, bcd: bool) {
@@ -165,7 +194,23 @@ impl Channel {
     }
 
     fn load_count_raw(&mut self, raw: u16) {
-        let divisor = if raw == 0 { 65_536 } else { raw as u32 };
+        let divisor = if self.bcd {
+            // Each nibble is a decimal digit; 0x0000 means 10000.
+            let mut v: u32 = 0;
+            for shift in [12u32, 8, 4, 0] {
+                let digit = ((raw >> shift) & 0xF) as u32;
+                v = v * 10 + digit.min(9);
+            }
+            if v == 0 {
+                10_000
+            } else {
+                v
+            }
+        } else if raw == 0 {
+            65_536
+        } else {
+            raw as u32
+        };
         self.reload = divisor;
         self.phase_ticks = 0;
         self.null_count = false;
@@ -174,10 +219,13 @@ impl Channel {
     fn current_out(&self) -> bool {
         // OUT behaviour is only approximated for the modes we care about.
         let Some(reload) = self.effective_reload() else {
-            return true;
+            // Mode 0 drives OUT low from the control-word write until
+            // terminal count; other modes idle high.
+            return self.mode != 0;
         };
 
         match self.mode {
+            0 => self.phase_ticks >= reload,
             2 => {
                 // Mode 2: high for reload-1 ticks, low for 1 tick.
                 self.phase_ticks != reload - 1
@@ -197,15 +245,17 @@ impl Channel {
             return 0;
         };
 
-        match self.mode {
-            2 => {
-                let remaining = reload.saturating_sub(self.phase_ticks);
-                if remaining == 65_536 {
-                    0
+        let remaining = match self.mode {
+            0 => {
+                if self.phase_ticks <= reload {
+                    reload - self.phase_ticks
                 } else {
-                    remaining as u16
+                    // Past terminal count the counter wraps and keeps
+                    // counting down from the modulus.
+                    self.count_modulus() - (self.phase_ticks - reload)
                 }
             }
+            2 => reload.saturating_sub(self.phase_ticks),
             3 => {
                 let reload = if reload == 1 { 2 } else { reload };
                 let high_ticks = reload.div_ceil(2);
@@ -216,15 +266,11 @@ impl Channel {
                     (self.phase_ticks - high_ticks, low_ticks.max(1))
                 };
                 let remaining_ticks = half_len.saturating_sub(ticks_into_half);
-                let counter = remaining_ticks.saturating_mul(2);
-                if counter == 65_536 {
-                    0
-                } else {
-                    counter as u16
-                }
+                remaining_ticks.saturating_mul(2)
             }
             _ => 0,
-        }
+        };
+        self.encode_count(remaining)
     }
 
     fn latch_count(&mut self) {
@@ -260,6 +306,20 @@ impl Channel {
         };
 
         match self.mode {
+            0 => {
+                // One pulse at terminal count; afterwards the counter
+                // wraps at the modulus and keeps counting (OUT stays high).
+                let modulus = self.count_modulus() as u64;
+                let before = self.phase_ticks as u64;
+                let total = before + ticks;
+                let pulses = u64::from(before < reload as u64 && total >= reload as u64);
+                self.phase_ticks = if total <= reload as u64 {
+                    total as u32
+                } else {
+                    (reload as u64 + (total - reload as u64) % modulus) as u32
+                };
+                pulses
+            }
             2 | 3 => {
                 let reload = if self.mode == 3 && reload == 1 {
                     2
@@ -327,13 +387,13 @@ impl Channel {
                 // goal and avoids getting stuck.
                 self.load_count_raw(val as u16);
             }
+            // Single-byte access: the unwritten byte is assumed zero on
+            // real hardware, it does not retain the previous count's byte.
             AccessMode::LobyteOnly => {
-                let high = (self.reload as u16) & 0xFF00;
-                self.load_count_raw(high | (val as u16));
+                self.load_count_raw(val as u16);
             }
             AccessMode::HibyteOnly => {
-                let low = (self.reload as u16) & 0x00FF;
-                self.load_count_raw(low | ((val as u16) << 8));
+                self.load_count_raw((val as u16) << 8);
             }
             AccessMode::LobyteHibyte => match self.write_phase {
                 BytePhase::Low => {
@@ -507,8 +567,9 @@ impl Pit8254 {
             let latch_status = (val & 0x10) == 0;
 
             for channel in 0..3 {
-                let sel_bit = 1u8 << (channel + 1); // bit1=ch0, bit2=ch1, bit3=ch2
-                if (val & sel_bit) == 0 {
+                // Read-back select bits are active-high: D1=ch0, D2=ch1, D3=ch2.
+                let sel_bit = 1u8 << (channel + 1);
+                if (val & sel_bit) != 0 {
                     if latch_count {
                         self.channels[channel].latch_count();
                     }
@@ -802,8 +863,8 @@ mod tests {
 
         // Read-back: latch status + count for channel 0.
         // D7-D6=11 (read-back), D5=0 (latch count), D4=0 (latch status),
-        // D3=1 (don't select ch2), D2=1 (don't select ch1), D1=0 (select ch0), D0=0.
-        pit.port_write(PIT_CMD, 1, 0b1100_1100);
+        // D3=0 (ch2 not selected), D2=0 (ch1 not selected), D1=1 (select ch0), D0=0.
+        pit.port_write(PIT_CMD, 1, 0b1100_0010);
 
         let status = pit.port_read(PIT_CH0, 1) as u8;
         assert_ne!(status, 0);
@@ -844,5 +905,95 @@ mod tests {
         pit.port_write(PIT_CMD, 0, 0x34);
         assert_eq!(pit.channels[0].mode, before_mode);
         assert_eq!(pit.channels[0].access_mode, before_access);
+    }
+
+    #[test]
+    fn read_back_selects_only_named_channel() {
+        let mut pit = Pit8254::new();
+        program_divisor(&mut pit, 0x34, 10); // ch0 mode2 divisor 10
+        // ch1: lobyte/hibyte, mode2, divisor 100.
+        pit.port_write(PIT_CMD, 1, 0x74);
+        pit.port_write(PIT_CH1, 1, 100);
+        pit.port_write(PIT_CH1, 1, 0);
+        pit.advance_ticks(3);
+
+        // Read-back latch count for ch0 only (D1=1, D2/D3=0).
+        pit.port_write(PIT_CMD, 1, 0b1110_0010);
+        pit.advance_ticks(1);
+        let lo = pit.port_read(PIT_CH0, 1) as u8;
+        let hi = pit.port_read(PIT_CH0, 1) as u8;
+        assert_eq!(u16::from_le_bytes([lo, hi]), 7, "ch0 count was latched");
+        // ch1 was not latched: reads are live (100 - 4 ticks).
+        let lo = pit.port_read(PIT_CH1, 1) as u8;
+        let hi = pit.port_read(PIT_CH1, 1) as u8;
+        assert_eq!(u16::from_le_bytes([lo, hi]), 96, "ch1 count stays live");
+    }
+
+    #[test]
+    fn mode0_terminal_count_pulses_once() {
+        let mut pit = Pit8254::new();
+        program_divisor(&mut pit, 0x30, 4); // ch0, lo/hi, mode0
+        pit.advance_ticks(3);
+        assert_eq!(pit.take_irq0_pulses(), 0);
+        pit.advance_ticks(1);
+        assert_eq!(pit.take_irq0_pulses(), 1);
+        // No periodic retrigger; counter wraps and keeps counting down.
+        pit.advance_ticks(10);
+        assert_eq!(pit.take_irq0_pulses(), 0);
+        pit.port_write(PIT_CMD, 1, 0x00); // latch ch0 count
+        let lo = pit.port_read(PIT_CH0, 1) as u8;
+        let hi = pit.port_read(PIT_CH0, 1) as u8;
+        // 4 + 10 = 14 ticks in: wrapped count is 65536 - 10.
+        assert_eq!(u16::from_le_bytes([lo, hi]), 65_526);
+    }
+
+    #[test]
+    fn control_word_stops_counting_until_new_count_loaded() {
+        let mut pit = Pit8254::new();
+        program_divisor(&mut pit, 0x34, 4); // mode2 divisor 4
+        pit.advance_ticks(4);
+        assert_eq!(pit.take_irq0_pulses(), 1);
+        // Reprogram mode without loading a count yet: null count, no pulses
+        // from the stale reload.
+        pit.port_write(PIT_CMD, 1, 0x34);
+        pit.advance_ticks(100);
+        assert_eq!(pit.take_irq0_pulses(), 0);
+        pit.port_write(PIT_CH0, 1, 2);
+        pit.port_write(PIT_CH0, 1, 0);
+        pit.advance_ticks(2);
+        assert_eq!(pit.take_irq0_pulses(), 1);
+    }
+
+    #[test]
+    fn single_byte_access_zeroes_other_byte() {
+        let mut pit = Pit8254::new();
+        program_divisor(&mut pit, 0x34, 0x1234);
+        // Lobyte-only mode2: divisor becomes 0x0010, not 0x1210.
+        pit.port_write(PIT_CMD, 1, 0x14);
+        pit.port_write(PIT_CH0, 1, 0x10);
+        pit.advance_ticks(16);
+        assert_eq!(pit.take_irq0_pulses(), 1);
+        // Hibyte-only mode2: divisor becomes 0x0200, not 0x0210.
+        pit.port_write(PIT_CMD, 1, 0x24);
+        pit.port_write(PIT_CH0, 1, 0x02);
+        pit.advance_ticks(0x1FF);
+        assert_eq!(pit.take_irq0_pulses(), 0);
+        pit.advance_ticks(1);
+        assert_eq!(pit.take_irq0_pulses(), 1);
+    }
+
+    #[test]
+    fn bcd_counting() {
+        let mut pit = Pit8254::new();
+        // ch0, lo/hi, mode2, BCD; divisor 0x0100 BCD = 100 ticks.
+        program_divisor(&mut pit, 0x35, 0x0100);
+        pit.advance_ticks(99);
+        assert_eq!(pit.take_irq0_pulses(), 0);
+        pit.port_write(PIT_CMD, 1, 0x00); // latch count
+        let lo = pit.port_read(PIT_CH0, 1) as u8;
+        let hi = pit.port_read(PIT_CH0, 1) as u8;
+        assert_eq!(u16::from_le_bytes([lo, hi]), 0x0001, "BCD-encoded count");
+        pit.advance_ticks(1);
+        assert_eq!(pit.take_irq0_pulses(), 1);
     }
 }

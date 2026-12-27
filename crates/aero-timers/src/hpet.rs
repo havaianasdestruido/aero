@@ -167,10 +167,17 @@ impl Hpet {
         sink.raise(Interrupt::Irq(self.timer0.cfg.irq), at_ns);
 
         if self.timer0.cfg.periodic && self.timer0.cfg.period_ticks != 0 {
+            // Skip periods that elapsed while the event sat in the queue:
+            // advancing by a single period would reschedule in the past and
+            // burst one interrupt per missed period.
+            let period = self.timer0.cfg.period_ticks;
+            let now_counter = self.counter_ticks(guest_now_ns);
+            let delta = now_counter.wrapping_sub(self.timer0.comparator);
+            let skips = delta / period + 1;
             self.timer0.comparator = self
                 .timer0
                 .comparator
-                .wrapping_add(self.timer0.cfg.period_ticks);
+                .wrapping_add(period.wrapping_mul(skips));
             self.reschedule_timer0(guest_now_ns, queue);
         }
     }
