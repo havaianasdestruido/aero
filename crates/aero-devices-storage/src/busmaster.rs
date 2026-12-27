@@ -29,30 +29,39 @@ pub enum DmaCommit {
 
 #[derive(Debug)]
 pub struct DmaRequest {
+    /// Device slot (0 = master, 1 = slave) that issued the command, latched when the
+    /// request is queued. Completion must target this device even if the guest rewrites
+    /// the Device/Head register (changing the selected drive) while the transfer is
+    /// still pending; resolving the target from the live selection at commit time would
+    /// write the data to the wrong drive.
+    pub device: usize,
     pub direction: DmaDirection,
     pub buffer: Vec<u8>,
     pub commit: Option<DmaCommit>,
 }
 
 impl DmaRequest {
-    pub fn ata_read(buffer: Vec<u8>) -> Self {
+    pub fn ata_read(device: usize, buffer: Vec<u8>) -> Self {
         Self {
+            device,
             direction: DmaDirection::ToMemory,
             buffer,
             commit: None,
         }
     }
 
-    pub fn ata_write(buffer: Vec<u8>, lba: u64, sectors: u64) -> Self {
+    pub fn ata_write(device: usize, buffer: Vec<u8>, lba: u64, sectors: u64) -> Self {
         Self {
+            device,
             direction: DmaDirection::FromMemory,
             buffer,
             commit: Some(DmaCommit::AtaWrite { lba, sectors }),
         }
     }
 
-    pub fn atapi_data_in(buffer: Vec<u8>) -> Self {
+    pub fn atapi_data_in(device: usize, buffer: Vec<u8>) -> Self {
         Self {
+            device,
             direction: DmaDirection::ToMemory,
             buffer,
             commit: None,
@@ -371,7 +380,7 @@ mod tests {
         bm.write(0, 1, 0x09);
 
         let mut req =
-            DmaRequest::ata_read(vec![0u8; BusMasterChannel::MAX_PRD_ENTRIES_PER_DMA + 1]);
+            DmaRequest::ata_read(0, vec![0u8; BusMasterChannel::MAX_PRD_ENTRIES_PER_DMA + 1]);
         let err = bm.execute_dma(&mut mem, &mut req).unwrap_err();
         assert_eq!(err, DmaError::PrdMissingEndOfTable);
     }
@@ -385,6 +394,7 @@ mod tests {
         bm.write(0, 1, 0x09);
 
         let mut req = DmaRequest {
+            device: 0,
             direction: DmaDirection::FromMemory,
             buffer: vec![0u8; 4],
             commit: None,
@@ -422,7 +432,7 @@ mod tests {
         // Direction=ToMemory.
         bm.write(0, 1, 0x09);
 
-        let mut req = DmaRequest::ata_read(vec![0xA5; SECTOR_SIZE]);
+        let mut req = DmaRequest::ata_read(0, vec![0xA5; SECTOR_SIZE]);
         let err = bm.execute_dma(&mut mem, &mut req).unwrap_err();
         assert_eq!(err, DmaError::PrdTooShort);
         assert_ne!(
@@ -469,7 +479,7 @@ mod tests {
         let buf: Vec<u8> = (0u16..(SECTOR_SIZE as u16))
             .map(|v| (v & 0xff) as u8)
             .collect();
-        let mut req = DmaRequest::ata_read(buf.clone());
+        let mut req = DmaRequest::ata_read(0, buf.clone());
         let err = bm.execute_dma(&mut mem, &mut req).unwrap_err();
         assert_eq!(err, DmaError::PrdMissingEndOfTable);
         assert_ne!(

@@ -1,5 +1,5 @@
 use aero_io_snapshot::io::state::codec::Encoder;
-use aero_io_snapshot::io::state::{IoSnapshot, SnapshotError, SnapshotWriter};
+use aero_io_snapshot::io::state::{IoSnapshot, SnapshotError, SnapshotVersion, SnapshotWriter};
 use aero_io_snapshot::io::storage::state::{
     AhciControllerState, DiskBackendState, DiskLayerState, IdeControllerState,
     LocalDiskBackendKind, LocalDiskBackendState, NvmeControllerState, MAX_IDE_DATA_BUFFER_BYTES,
@@ -1392,5 +1392,99 @@ fn ide_snapshot_rejects_short_atapi_packet_buffer() {
     assert_eq!(
         err,
         SnapshotError::InvalidFieldEncoding("ide atapi packet buffer too small")
+    );
+}
+
+fn ide_channel_with_pending_dma() -> Vec<u8> {
+    Encoder::new()
+        // ports
+        .u16(0x1f0)
+        .u16(0x3f6)
+        .u8(14)
+        // task file (6 regs + 5 HOB regs); Device/Head selects the slave.
+        .u8(0)
+        .u8(0)
+        .u8(0)
+        .u8(0)
+        .u8(0)
+        .u8(0xf0)
+        .u8(0)
+        .u8(0)
+        .u8(0)
+        .u8(0)
+        .u8(0)
+        // pending flags (5 bools)
+        .bool(false)
+        .bool(false)
+        .bool(false)
+        .bool(false)
+        .bool(false)
+        // status/error/control/irq
+        .u8(0)
+        .u8(0)
+        .u8(0)
+        .bool(false)
+        // data_mode + transfer_kind
+        .u8(0)
+        .u8(0)
+        // data_index + data_len (empty buffer)
+        .u32(0)
+        .u32(0)
+        // pio_write absent
+        .u8(0)
+        // pending_dma present, direction ToMemory, empty buffer, no commit
+        .u8(1)
+        .u8(0)
+        .u32(0)
+        .u8(0)
+        // bus master cmd/status/prd_addr
+        .u8(0)
+        .u8(0)
+        .u32(0)
+        // drives: none, none
+        .u8(0)
+        .u8(0)
+        .finish()
+}
+
+#[test]
+fn ide_snapshot_without_dma_device_tag_loads_with_unknown_device() {
+    const TAG_PRIMARY: u16 = 2;
+
+    // IDE 2.0 snapshot: no DMA-device tags (added in 2.1). It must still load,
+    // with the issuing device unknown so restore can fall back to the restored
+    // Device/Head selection.
+    let mut w = SnapshotWriter::new(IdeControllerState::DEVICE_ID, SnapshotVersion::new(2, 0));
+    w.field_bytes(TAG_PRIMARY, ide_channel_with_pending_dma());
+
+    let mut state = IdeControllerState::default();
+    state.load_state(&w.finish()).unwrap();
+    let req = state
+        .primary
+        .pending_dma
+        .expect("pending DMA should survive a pre-2.1 snapshot");
+    assert_eq!(req.device, None);
+}
+
+#[test]
+fn ide_snapshot_rejects_invalid_dma_device_tag() {
+    const TAG_PRIMARY: u16 = 2;
+    const TAG_PRIMARY_DMA_DEVICE: u16 = 4;
+
+    // DMA device is a slot index; only 0..=1 are valid.
+    let mut w = SnapshotWriter::new(
+        IdeControllerState::DEVICE_ID,
+        IdeControllerState::DEVICE_VERSION,
+    );
+    w.field_bytes(TAG_PRIMARY, ide_channel_with_pending_dma());
+    w.field_u8(TAG_PRIMARY_DMA_DEVICE, 2);
+
+    let mut state = IdeControllerState::default();
+    let err = state
+        .load_state(&w.finish())
+        .expect_err("snapshot should reject invalid DMA device slot");
+    assert_eq!(
+        err,
+        SnapshotError::InvalidFieldEncoding("ide dma device")
     );
 }

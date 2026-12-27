@@ -247,6 +247,9 @@ fn ide_state_roundtrip() {
             data: vec![1, 2, 3, 4, 5],
             data_index: 2,
             pending_dma: Some(IdeDmaRequestState {
+                // Slave issued the DMA even though tf.device selects the master:
+                // the issuing device roundtrips independently of the selection.
+                device: Some(1),
                 direction: IdeDmaDirection::ToMemory,
                 buffer: vec![9, 8, 7],
                 commit: None,

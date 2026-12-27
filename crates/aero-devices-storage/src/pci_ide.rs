@@ -689,7 +689,7 @@ impl Channel {
                     PacketResult::DmaIn(buf) => {
                         // Queue a DMA transfer; completion will raise IRQ.
                         self.set_atapi_ireason(0x02);
-                        self.pending_dma = Some(DmaRequest::atapi_data_in(buf));
+                        self.pending_dma = Some(DmaRequest::atapi_data_in(idx, buf));
                         self.status &= !(IDE_STATUS_DRQ | IDE_STATUS_BSY);
                         self.status |= IDE_STATUS_DRDY | IDE_STATUS_DSC;
                         // Packet phase completed; DMA engine will move data.
@@ -1207,13 +1207,14 @@ impl IdeController {
                                 .filter(|&v| v <= MAX_IDE_DATA_BUFFER_BYTES);
 
                             byte_len.and_then(|len| {
-                                try_alloc_zeroed(len)
-                                    .map(|buf| DmaRequest::ata_write(buf, lba, sectors))
+                                try_alloc_zeroed(len).map(|buf| {
+                                    DmaRequest::ata_write(dev_idx, buf, lba, sectors)
+                                })
                             })
                         } else {
                             ata_pio_read(dev, lba, sectors)
                                 .ok()
-                                .map(DmaRequest::ata_read)
+                                .map(|buf| DmaRequest::ata_read(dev_idx, buf))
                         }
                     }
                     _ => None,
@@ -1374,14 +1375,18 @@ impl IdeController {
             return;
         };
 
+        // The target device was latched when the request was queued. The guest may have
+        // rewritten Device/Head since then; completion (write commit and the ATAPI
+        // status-phase transition) must still apply to the issuing device, never to
+        // whichever drive happens to be selected now.
+        let dev_idx = req.device;
         match bm.execute_dma(mem, &mut req) {
             Ok(()) => {
                 let mut ok = true;
                 // Commit writes after the DMA engine has pulled data from guest memory.
                 if let Some(DmaCommit::AtaWrite { lba, sectors }) = req.commit.take() {
-                    let dev_idx = chan.selected_drive() as usize;
-                    ok = match chan.devices[dev_idx].as_mut() {
-                        Some(IdeDevice::Ata(dev)) => {
+                    ok = match chan.devices.get_mut(dev_idx) {
+                        Some(Some(IdeDevice::Ata(dev))) => {
                             ata_pio_write(dev, lba, sectors, &req.buffer).is_ok()
                         }
                         _ => false,
@@ -1391,8 +1396,7 @@ impl IdeController {
                 if ok {
                     bm.finish_success();
                     // For ATAPI DMA commands, transition to status phase (interrupt reason).
-                    let dev_idx = chan.selected_drive() as usize;
-                    if matches!(chan.devices[dev_idx], Some(IdeDevice::Atapi(_))) {
+                    if matches!(chan.devices.get(dev_idx), Some(Some(IdeDevice::Atapi(_)))) {
                         chan.set_atapi_ireason(0x03); // IO=1, CoD=1
                     }
                     chan.complete_non_data_command();
@@ -1404,8 +1408,7 @@ impl IdeController {
             Err(_) => {
                 bm.finish_error();
                 // For ATAPI DMA commands, still transition to status phase.
-                let dev_idx = chan.selected_drive() as usize;
-                if matches!(chan.devices[dev_idx], Some(IdeDevice::Atapi(_))) {
+                if matches!(chan.devices.get(dev_idx), Some(Some(IdeDevice::Atapi(_)))) {
                     chan.set_atapi_ireason(0x03);
                 }
                 chan.abort_command(0x04);
@@ -1621,6 +1624,9 @@ impl Piix3IdePciDevice {
             });
 
             let pending_dma = chan.pending_dma.as_ref().map(|req| IdeDmaRequestState {
+                // Latched issuing device, so a snapshot taken after the guest
+                // rewrote Device/Head still completes DMA on the right drive.
+                device: Some(req.device as u8),
                 direction: match req.direction {
                     crate::busmaster::DmaDirection::ToMemory => IdeDmaDirection::ToMemory,
                     crate::busmaster::DmaDirection::FromMemory => IdeDmaDirection::FromMemory,
@@ -1778,7 +1784,18 @@ impl Piix3IdePciDevice {
 
             chan.pio_write = state.pio_write.as_ref().map(|pw| (pw.lba, pw.sectors));
 
+            // IDE 2.1+ snapshots record which device queued a pending DMA request.
+            // Older snapshots do not, so fall back to the restored Device/Head
+            // selection; that matches the issuing device unless the guest changed
+            // the selection after queueing the transfer and before the snapshot.
+            let selected_drive = chan.selected_drive() as usize;
+            let device_count = chan.devices.len();
             chan.pending_dma = state.pending_dma.as_ref().map(|req| DmaRequest {
+                device: req
+                    .device
+                    .map(usize::from)
+                    .filter(|&device| device < device_count)
+                    .unwrap_or(selected_drive),
                 direction: match req.direction {
                     IdeDmaDirection::ToMemory => crate::busmaster::DmaDirection::ToMemory,
                     IdeDmaDirection::FromMemory => crate::busmaster::DmaDirection::FromMemory,
@@ -2085,7 +2102,7 @@ mod tests {
         chan.data = vec![1, 2, 3];
         chan.data_index = 1;
         chan.irq_pending = false;
-        chan.pending_dma = Some(DmaRequest::ata_read(vec![0xAA]));
+        chan.pending_dma = Some(DmaRequest::ata_read(0, vec![0xAA]));
         chan.pio_write = Some((0x1234, 1));
 
         // Use a length that deterministically fails `try_reserve_exact` with a capacity overflow,
@@ -3361,6 +3378,134 @@ mod tests {
         assert!(
             got.iter().all(|&b| b == 0xFF),
             "direction mismatch should prevent any DMA writes"
+        );
+    }
+
+    #[test]
+    fn ata_write_dma_commits_to_issuing_drive_after_device_head_change() {
+        // Regression: the DMA target must be latched when the command is issued. If the
+        // guest rewrites Device/Head (selecting the slave) while the transfer is still
+        // pending, the commit must still land on the master that issued WRITE DMA, not
+        // on the newly selected slave.
+        let mut ctl = setup_primary_ata_controller_with_sector0(0x11);
+        let mut slave_disk = RawDisk::create(MemBackend::new(), SECTOR_SIZE as u64).unwrap();
+        slave_disk
+            .write_sectors(0, &vec![0x22u8; SECTOR_SIZE])
+            .unwrap();
+        ctl.primary.devices[1] = Some(IdeDevice::Ata(Box::new(
+            AtaDrive::new(Box::new(slave_disk)).unwrap(),
+        )));
+        ctl.primary.drive_present[1] = true;
+
+        let mut mem = Bus::new(0x8000);
+        let prd_addr: u64 = 0x1000;
+        let dma_buf: u64 = 0x2000;
+        mem.write_u32(prd_addr, dma_buf as u32);
+        mem.write_u16(prd_addr + 4, SECTOR_SIZE as u16);
+        mem.write_u16(prd_addr + 6, 0x8000); // EOT
+        mem.write_physical(dma_buf, &vec![0xA5u8; SECTOR_SIZE]);
+
+        let bm_base = ctl.bus_master_base();
+        ctl.io_write(bm_base + 4, 4, prd_addr as u32);
+
+        // WRITE DMA for LBA 0, 1 sector, on the master.
+        let cmd_base = PRIMARY_PORTS.cmd_base;
+        ctl.io_write(cmd_base + ATA_REG_DEVICE, 1, 0xE0);
+        ctl.io_write(cmd_base + ATA_REG_SECTOR_COUNT, 1, 1);
+        ctl.io_write(cmd_base + ATA_REG_LBA0, 1, 0);
+        ctl.io_write(cmd_base + ATA_REG_LBA1, 1, 0);
+        ctl.io_write(cmd_base + ATA_REG_LBA2, 1, 0);
+        ctl.io_write(cmd_base + ATA_REG_STATUS_COMMAND, 1, 0xCA);
+        assert!(ctl.primary.pending_dma.is_some());
+
+        // Guest selects the slave before the Bus Master engine runs.
+        ctl.io_write(cmd_base + ATA_REG_DEVICE, 1, 0xF0);
+
+        // Start bus master (direction = from memory) and run the transfer.
+        ctl.io_write(bm_base, 1, 0x01);
+        ctl.tick(&mut mem);
+
+        let bm_st = ctl.io_read(bm_base + 2, 1) as u8;
+        assert_eq!(bm_st & 0x07, 0x04, "BMIDE status should have IRQ set, no ERR");
+
+        // The issuing drive (master) received the data...
+        let master = read_primary_sector0_via_pio(&mut ctl);
+        assert_eq!(master, vec![0xA5u8; SECTOR_SIZE]);
+
+        // ...and the slave that was selected mid-transfer is untouched.
+        ctl.io_write(cmd_base + ATA_REG_DEVICE, 1, 0xF0);
+        ctl.io_write(cmd_base + ATA_REG_SECTOR_COUNT, 1, 1);
+        ctl.io_write(cmd_base + ATA_REG_LBA0, 1, 0);
+        ctl.io_write(cmd_base + ATA_REG_LBA1, 1, 0);
+        ctl.io_write(cmd_base + ATA_REG_LBA2, 1, 0);
+        ctl.io_write(cmd_base + ATA_REG_STATUS_COMMAND, 1, 0x20);
+        let mut slave = vec![0u8; SECTOR_SIZE];
+        for i in 0..(SECTOR_SIZE / 2) {
+            let w = ctl.io_read(cmd_base + ATA_REG_DATA, 2) as u16;
+            slave[i * 2..i * 2 + 2].copy_from_slice(&w.to_le_bytes());
+        }
+        assert_eq!(slave, vec![0x22u8; SECTOR_SIZE]);
+    }
+
+    #[test]
+    fn snapshot_restores_pending_dma_issuing_device_not_current_selection() {
+        // Regression: a snapshot taken while DMA is pending must remember which
+        // device issued the request, even if the guest has since selected the
+        // other drive. Restoring must not retarget the transfer to the selection
+        // stored in Device/Head.
+        let mut dev = Piix3IdePciDevice::new();
+        dev.controller.primary.pending_dma =
+            Some(DmaRequest::ata_write(0, vec![0xA5; SECTOR_SIZE], 0, 1));
+        // Guest selected the slave after queueing the master's WRITE DMA.
+        dev.controller.primary.tf.device = 0xF0;
+
+        let state = dev.snapshot_state();
+        assert_eq!(
+            state
+                .primary
+                .pending_dma
+                .as_ref()
+                .expect("pending DMA in snapshot state")
+                .device,
+            Some(0)
+        );
+
+        // Full byte-level roundtrip (IDE 2.1 DMA-device tag).
+        let bytes = dev.save_state();
+        let mut restored = Piix3IdePciDevice::new();
+        restored.load_state(&bytes).unwrap();
+        assert_eq!(
+            restored
+                .controller
+                .primary
+                .pending_dma
+                .as_ref()
+                .expect("pending DMA after restore")
+                .device,
+            0,
+            "DMA must stay targeted at the issuing master, not the selected slave"
+        );
+
+        // Pre-2.1 snapshots carry no issuing device: restore falls back to the
+        // restored Device/Head selection (slave here), as before.
+        let mut legacy_state = state;
+        legacy_state
+            .primary
+            .pending_dma
+            .as_mut()
+            .expect("pending DMA in snapshot state")
+            .device = None;
+        let mut legacy = Piix3IdePciDevice::new();
+        legacy.restore_state(&legacy_state);
+        assert_eq!(
+            legacy
+                .controller
+                .primary
+                .pending_dma
+                .as_ref()
+                .expect("pending DMA after legacy restore")
+                .device,
+            1
         );
     }
 
