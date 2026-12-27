@@ -10,6 +10,21 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Aero Platform</title>
+      <script>
+      // GitHub Pages cannot set COOP/COEP headers; register the COI
+      // service worker and reload once so SharedArrayBuffer unlocks.
+      if ("serviceWorker" in navigator && !window.crossOriginIsolated) {
+        navigator.serviceWorker
+          .register("./coi-serviceworker.js")
+          .then(() => {
+            if (!navigator.serviceWorker.controller && !sessionStorage.getItem("aero-coi-reloaded")) {
+              sessionStorage.setItem("aero-coi-reloaded", "1");
+              location.reload();
+            }
+          })
+          .catch(() => {});
+      }
+    </script>
   </head>
   <body>
     <div id="app"></div>

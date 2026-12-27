@@ -188,6 +188,9 @@ function persistentCacheShimPlugin(): Plugin {
 }
 
 export default defineConfig({
+  // GitHub Pages serves project sites under /<repo>/; the deploy
+  // workflow passes that as VITE_BASE. Local dev stays at /.
+  base: process.env.VITE_BASE || '/',
   assetsInclude: ['**/*.wasm'],
   build: {
     // Ensure `.wasm` is always emitted as a file so `fetch()`/`instantiateStreaming()`
