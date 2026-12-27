@@ -151,7 +151,8 @@ describe("web/scripts/ensure_wasm.mjs", () => {
       // Pretend the JIT crate exists.
       if (p.endsWith("/crates/aero-jit-wasm/Cargo.toml")) return true;
 
-      // Core + GPU + D3D11 outputs already exist for the threaded build.
+      // Core + GPU outputs already exist for the threaded build; D3D11 uses
+      // the canonical single-threaded directory for both variants.
       if (
         p.includes("/web/src/wasm/pkg-threaded/") &&
         (p.endsWith("/aero_wasm.js") || p.endsWith("/aero_wasm_bg.wasm"))
@@ -165,15 +166,16 @@ describe("web/scripts/ensure_wasm.mjs", () => {
         return true;
       }
       if (
-        p.includes("/web/src/wasm/pkg-threaded-d3d11/") &&
+        p.includes("/web/src/wasm/pkg-single-d3d11/") &&
         (p.endsWith("/aero_d3d11_wasm.js") || p.endsWith("/aero_d3d11_wasm_bg.wasm"))
       ) {
         return true;
       }
 
-      // JIT outputs are missing until the build step runs.
+      // JIT outputs (canonical pkg-jit-single for both variants) are missing
+      // until the build step runs.
       if (
-        p.includes("/web/src/wasm/pkg-jit-threaded/") &&
+        p.includes("/web/src/wasm/pkg-jit-single/") &&
         (p.endsWith("/aero_jit_wasm.js") || p.endsWith("/aero_jit_wasm_bg.wasm"))
       ) {
         return builtJit;
@@ -330,19 +332,6 @@ describe("web/scripts/ensure_wasm.mjs", () => {
       ) {
         return builtThreaded;
       }
-      if (
-        p.includes("/web/src/wasm/pkg-threaded-d3d11/") &&
-        (p.endsWith("/aero_d3d11_wasm.js") || p.endsWith("/aero_d3d11_wasm_bg.wasm"))
-      ) {
-        return builtThreaded;
-      }
-      if (
-        p.includes("/web/src/wasm/pkg-jit-threaded/") &&
-        (p.endsWith("/aero_jit_wasm.js") || p.endsWith("/aero_jit_wasm_bg.wasm"))
-      ) {
-        return builtThreaded;
-      }
-
       return false;
     });
 
@@ -365,7 +354,9 @@ describe("web/scripts/ensure_wasm.mjs", () => {
     expect(argv[1]).toBe("threaded");
     const idx = argv.indexOf("--packages");
     expect(idx).toBeGreaterThanOrEqual(0);
-    expect(argv[idx + 1]).toBe("core,gpu,d3d11,jit");
+    // JIT/D3D11 are canonical single-threaded packages shared by both
+    // variants, so ensuring threaded after single only builds core + gpu.
+    expect(argv[idx + 1]).toBe("core,gpu");
   });
 
   it("fails if build succeeds but expected outputs are still missing", async () => {

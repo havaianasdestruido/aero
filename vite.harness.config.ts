@@ -208,10 +208,20 @@ export default defineConfig({
         webusb_diagnostics: fileURLToPath(new URL('./apps/web/webusb_diagnostics.html', import.meta.url)),
         webgl2_fallback_demo: fileURLToPath(new URL('./apps/web/webgl2_fallback_demo.html', import.meta.url)),
         ipc_demo: fileURLToPath(new URL('./apps/web/demo/ipc_demo.html', import.meta.url)),
-        vm_boot_vga_serial_smoke: fileURLToPath(new URL('./apps/web/vm-boot-vga-serial-smoke.html', import.meta.url)),
-        wddm_scanout_smoke: fileURLToPath(new URL('./apps/web/wddm-scanout-smoke.html', import.meta.url)),
-        wddm_scanout_vram_smoke: fileURLToPath(new URL('./apps/web/wddm-scanout-vram-smoke.html', import.meta.url)),
-        wddm_scanout_debug: fileURLToPath(new URL('./apps/web/wddm-scanout-debug.html', import.meta.url)),
+        // Smoke/debug pages are test fixtures, not product pages: they stay
+        // out of the production/deploy bundle by default and are only built
+        // when AERO_INCLUDE_SMOKE_PAGES=1 (the Playwright preview server in
+        // playwright.config.ts sets it, since e2e specs navigate to them).
+        // The Vite dev server serves them from disk either way, so local
+        // manual testing is unaffected.
+        ...(process.env.AERO_INCLUDE_SMOKE_PAGES === '1'
+          ? {
+              vm_boot_vga_serial_smoke: fileURLToPath(new URL('./apps/web/vm-boot-vga-serial-smoke.html', import.meta.url)),
+              wddm_scanout_smoke: fileURLToPath(new URL('./apps/web/wddm-scanout-smoke.html', import.meta.url)),
+              wddm_scanout_vram_smoke: fileURLToPath(new URL('./apps/web/wddm-scanout-vram-smoke.html', import.meta.url)),
+              wddm_scanout_debug: fileURLToPath(new URL('./apps/web/wddm-scanout-debug.html', import.meta.url)),
+            }
+          : {}),
       },
     },
   },

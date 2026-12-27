@@ -38,21 +38,33 @@ const variants = [
   { name: "threaded" },
 ];
 
+// JIT and D3D11 are always built single-threaded into one canonical directory
+// (see build_wasm.mjs), so they are only reported under `single` instead of
+// being double-counted as an identical "threaded" copy.
 const packages = [
   {
     label: "core (aero-wasm)",
     outName: "aero_wasm",
+    variants: ["single", "threaded"],
     dirForVariant: (variant) => (variant === "threaded" ? "pkg-threaded" : "pkg-single"),
   },
   {
     label: "gpu (aero-gpu-wasm)",
     outName: "aero_gpu_wasm",
+    variants: ["single", "threaded"],
     dirForVariant: (variant) => (variant === "threaded" ? "pkg-threaded-gpu" : "pkg-single-gpu"),
   },
   {
     label: "jit (aero-jit-wasm)",
     outName: "aero_jit_wasm",
-    dirForVariant: (variant) => (variant === "threaded" ? "pkg-jit-threaded" : "pkg-jit-single"),
+    variants: ["single"],
+    dirForVariant: () => "pkg-jit-single",
+  },
+  {
+    label: "d3d11 (aero-d3d11-wasm)",
+    outName: "aero_d3d11_wasm",
+    variants: ["single"],
+    dirForVariant: () => "pkg-single-d3d11",
   },
 ];
 
@@ -66,6 +78,9 @@ for (const variant of variants) {
   const results = [];
 
   for (const pkg of packages) {
+    if (!pkg.variants.includes(variant.name)) {
+      continue;
+    }
     const dir = path.join(wasmRoot, pkg.dirForVariant(variant.name));
     const wasmPath = path.join(dir, `${pkg.outName}_bg.wasm`);
     if (!fs.existsSync(wasmPath)) {

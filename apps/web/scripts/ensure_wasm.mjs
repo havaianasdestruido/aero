@@ -27,16 +27,11 @@ export function ensureVariant(variant) {
         "apps/web/src/wasm",
         variant === "threaded" ? "pkg-threaded-gpu" : "pkg-single-gpu",
     );
-    const outDirAeroD3d11 = path.join(
-        repoRoot,
-        "apps/web/src/wasm",
-        variant === "threaded" ? "pkg-threaded-d3d11" : "pkg-single-d3d11",
-    );
-    const outDirAeroJit = path.join(
-        repoRoot,
-        "apps/web/src/wasm",
-        variant === "threaded" ? "pkg-jit-threaded" : "pkg-jit-single",
-    );
+    // JIT and D3D11 are always built single-threaded (see build_wasm.mjs), so
+    // both variants share one canonical output directory. Ensuring the
+    // threaded variant therefore does not rebuild them.
+    const outDirAeroD3d11 = path.join(repoRoot, "apps/web/src/wasm", "pkg-single-d3d11");
+    const outDirAeroJit = path.join(repoRoot, "apps/web/src/wasm", "pkg-jit-single");
 
     const packages = [
         {

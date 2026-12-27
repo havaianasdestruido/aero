@@ -275,6 +275,9 @@ export default defineConfig({
     },
     {
       command: `pnpm exec vite build --config vite.harness.config.ts --emptyOutDir && pnpm exec vite preview --config vite.harness.config.ts --host 127.0.0.1 --port ${PREVIEW_PORT} --strictPort`,
+      // e2e specs navigate to the smoke/debug pages, which production builds
+      // exclude by default (see vite.harness.config.ts).
+      env: { AERO_INCLUDE_SMOKE_PAGES: '1' },
       port: PREVIEW_PORT,
       timeout: 300_000,
       reuseExistingServer: REUSE_EXISTING_SERVER,
