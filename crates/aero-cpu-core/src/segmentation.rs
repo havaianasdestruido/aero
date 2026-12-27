@@ -319,6 +319,13 @@ impl CpuState {
                     reg.base = 0;
                     reg.limit = 0;
                     reg.access = SEG_ACCESS_UNUSABLE;
+                    // Loading FS/GS with a null selector also clears the
+                    // MSR-backed base used by long-mode addressing.
+                    match seg {
+                        Seg::FS => self.msr.fs_base = 0,
+                        Seg::GS => self.msr.gs_base = 0,
+                        _ => {}
+                    }
                     return Ok(());
                 }
             }
@@ -377,6 +384,18 @@ impl CpuState {
         reg.base = seg_desc.base;
         reg.limit = seg_desc.limit;
         reg.access = seg_desc.attrs.encode_access_rights();
+
+        // FS/GS have a single architectural base register, read through
+        // IA32_FS_BASE/IA32_GS_BASE in long mode and through the descriptor
+        // cache in compatibility/legacy modes. A selector load must update
+        // both views (zero-extending the 32-bit descriptor base), otherwise
+        // `mov fs, ax` in long mode would leave addressing on the stale
+        // MSR base.
+        match seg {
+            Seg::FS => self.msr.fs_base = seg_desc.base,
+            Seg::GS => self.msr.gs_base = seg_desc.base,
+            _ => {}
+        }
 
         // On far transfers loading CS, long mode may become active.
         if seg == Seg::CS && reason == LoadReason::FarControlTransfer {

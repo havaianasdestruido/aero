@@ -5,7 +5,7 @@ use crate::linear_mem::{
     write_u32_wrapped, write_u64_wrapped,
 };
 use crate::mem::CpuBus;
-use crate::state::{mask_bits, CpuState};
+use crate::state::{mask_bits, CpuMode, CpuState};
 use aero_x86::{DecodedInst, Instruction, MemorySize, Mnemonic, OpKind, Register};
 
 pub fn handles_mnemonic(m: Mnemonic) -> bool {
@@ -476,12 +476,14 @@ pub(crate) fn calc_ea(
     // carry-propagation on x86-64; u64 is sufficient since the final mask
     // produces the correct truncated result regardless of intermediate overflow.
     let mut offset: u64 = instr.memory_displacement64();
-    if base == Register::RIP {
+    if base == Register::RIP || base == Register::EIP {
         offset = offset.wrapping_sub(next_ip);
     }
 
     let addr_bits = if base == Register::RIP {
         64
+    } else if base == Register::EIP {
+        32
     } else if base != Register::None {
         reg_bits(base)?
     } else if index != Register::None {
@@ -489,6 +491,16 @@ pub(crate) fn calc_ea(
     } else {
         match instr.memory_displ_size() {
             2 => 16,
+            // Absolute disp32 (SIB with no base/index): in long mode the
+            // displacement is sign-extended to 64 bits (e.g. a kernel
+            // address 0xFFFF_FFFF_8000_0000 encodes as disp32 0x8000_0000),
+            // so truncating the effective address to 32 bits here would
+            // silently relocate it to low memory. `memory_displacement64()`
+            // already returns the sign-extended value; keep all 64 bits.
+            // (A 67h-prefixed absolute operand in long mode is the one case
+            // this cannot distinguish without the prefix; it is vanishingly
+            // rare compared to sign-extended kernel absolutes.)
+            4 if state.mode == CpuMode::Long => 64,
             4 => 32,
             8 => 64,
             _ => state.bitness(),
@@ -496,7 +508,7 @@ pub(crate) fn calc_ea(
     };
 
     if base != Register::None {
-        let base_val = if base == Register::RIP {
+        let base_val = if base == Register::RIP || base == Register::EIP {
             next_ip
         } else {
             state.read_reg(base)
@@ -574,6 +586,21 @@ mod tests {
 
         // next_ip + disp32
         assert_eq!(addr, next_ip.wrapping_add(0x12345678));
+    }
+
+    #[test]
+    fn calc_ea_disp32_absolute_sign_extends_in_long_mode() {
+        // mov rax, qword ptr [0xFFFF_FFFF_8000_0000]
+        // SIB with no base/index encodes the address as a disp32 that the
+        // architecture sign-extends to 64 bits in long mode.
+        let bytes = [0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x80];
+        let ip = 0x1000u64;
+        let decoded = aero_x86::decode(&bytes, ip, 64).expect("decode");
+        let next_ip = ip + decoded.len as u64;
+
+        let state = CpuState::new(CpuMode::Bit64);
+        let addr = calc_ea(&state, &decoded.instr, next_ip, false).expect("calc_ea");
+        assert_eq!(addr, 0xFFFF_FFFF_8000_0000);
     }
 
     #[test]

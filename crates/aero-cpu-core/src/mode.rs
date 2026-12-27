@@ -75,6 +75,9 @@ impl CpuState {
     /// Implements the SWAPGS instruction semantics (swap GS_BASE and KERNEL_GS_BASE).
     pub fn swapgs(&mut self) {
         core::mem::swap(&mut self.msr.gs_base, &mut self.msr.kernel_gs_base);
+        // Keep the descriptor cache coherent for compatibility-mode
+        // addressing, which reads the cache instead of the MSR.
+        self.segments.gs.base = self.msr.gs_base;
     }
 
     /// Convenience: updates CR0.PE while keeping the rest of CR0 unchanged.

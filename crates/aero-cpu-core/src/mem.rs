@@ -244,9 +244,11 @@ pub trait CpuBus {
     /// Default implementation: byte-wise copy using scalar `read_u8`/`write_u8`,
     /// choosing a direction that preserves memmove overlap semantics.
     fn bulk_copy(&mut self, dst: u64, src: u64, len: usize) -> Result<bool, Exception> {
-        if len == 0 || dst == src {
+        if len == 0 {
             return Ok(true);
         }
+        // `dst == src` still goes through scalar read/write below so paging
+        // faults and bus side effects are preserved (see PagingBus).
 
         let len_u64 = u64::try_from(len).map_err(|_| Exception::MemoryFault)?;
         let src_end = src.checked_add(len_u64).ok_or(Exception::MemoryFault)?;
@@ -458,9 +460,11 @@ impl CpuBus for FlatTestBus {
     }
 
     fn bulk_copy(&mut self, dst: u64, src: u64, len: usize) -> Result<bool, Exception> {
-        if len == 0 || dst == src {
+        if len == 0 {
             return Ok(true);
         }
+        // Validate the range even when `dst == src`: an out-of-bounds
+        // same-address copy must fault, not silently succeed.
 
         let src_range = self.range(src, len)?;
         let dst_range = self.range(dst, len)?;

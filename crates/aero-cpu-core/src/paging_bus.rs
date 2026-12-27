@@ -677,9 +677,14 @@ where
     }
 
     fn bulk_copy(&mut self, dst: u64, src: u64, len: usize) -> Result<bool, Exception> {
-        if len == 0 || dst == src {
+        if len == 0 {
             return Ok(true);
         }
+        // Note: `dst == src` is *not* a no-op shortcut. A same-address copy
+        // (e.g. REP MOVS with RSI == RDI) still performs a read and a write
+        // per element architecturally: it must fault/decline on unmapped or
+        // read-only pages and update accessed/dirty bits. The preflight and
+        // copy loop below handle the identical-range case correctly.
 
         // Treat address arithmetic overflow as a reason to decline the bulk fast path so callers
         // can fall back to scalar accesses (which preserve correct architectural wrap/partial
