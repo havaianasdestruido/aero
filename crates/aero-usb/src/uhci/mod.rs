@@ -18,11 +18,12 @@ use crate::hub::RootHub;
 use crate::memory::MemoryBus;
 
 use regs::*;
-use schedule::{process_frame, ScheduleContext};
+use schedule::{DataToggles, ScheduleContext, process_frame};
 
 pub struct UhciController {
     regs: UhciRegs,
     hub: RootHub,
+    toggles: DataToggles,
     irq_level: bool,
     prev_port_resume_detect: bool,
 }
@@ -32,6 +33,7 @@ impl UhciController {
         Self {
             regs: UhciRegs::new(),
             hub: RootHub::new(),
+            toggles: DataToggles::default(),
             irq_level: false,
             prev_port_resume_detect: false,
         }
@@ -80,6 +82,7 @@ impl UhciController {
 
     fn reset(&mut self) {
         self.regs = UhciRegs::new();
+        self.toggles.clear();
         self.irq_level = false;
         self.prev_port_resume_detect = false;
     }
@@ -361,6 +364,7 @@ impl UhciController {
                 hub: &mut self.hub,
                 usbsts: &mut self.regs.usbsts,
                 usbint_causes: &mut self.regs.usbint_causes,
+                toggles: &mut self.toggles,
             };
             process_frame(&mut ctx, self.regs.flbaseadd, frame_index);
         }
@@ -390,6 +394,7 @@ impl IoSnapshot for UhciController {
         const TAG_SOFMOD: u16 = 7;
         const TAG_ROOT_HUB_PORTS: u16 = 8;
         const TAG_PREV_PORT_RD: u16 = 9;
+        const TAG_DATA_TOGGLES: u16 = 10;
 
         let mut w = SnapshotWriter::new(Self::DEVICE_ID, Self::DEVICE_VERSION);
         w.field_u16(TAG_USBCMD, self.regs.usbcmd);
@@ -401,6 +406,7 @@ impl IoSnapshot for UhciController {
         w.field_u8(TAG_SOFMOD, self.regs.sofmod);
         w.field_bytes(TAG_ROOT_HUB_PORTS, self.hub.save_snapshot_ports());
         w.field_bool(TAG_PREV_PORT_RD, self.prev_port_resume_detect);
+        w.field_bytes(TAG_DATA_TOGGLES, self.toggles.snapshot_bytes());
         w.finish()
     }
 
@@ -414,12 +420,14 @@ impl IoSnapshot for UhciController {
         const TAG_SOFMOD: u16 = 7;
         const TAG_ROOT_HUB_PORTS: u16 = 8;
         const TAG_PREV_PORT_RD: u16 = 9;
+        const TAG_DATA_TOGGLES: u16 = 10;
 
         let r = SnapshotReader::parse(bytes, Self::DEVICE_ID)?;
         r.ensure_device_major(Self::DEVICE_VERSION.major)?;
 
         // Reset controller-local state without disturbing attached device models.
         self.regs = UhciRegs::new();
+        self.toggles.clear();
         self.irq_level = false;
         self.prev_port_resume_detect = false;
 
@@ -451,6 +459,12 @@ impl IoSnapshot for UhciController {
 
         if let Some(prev) = r.bool(TAG_PREV_PORT_RD)? {
             self.prev_port_resume_detect = prev;
+        }
+
+        // Optional for snapshots taken before data-toggle modelling existed;
+        // absent state means every endpoint restarts at DATA0.
+        if let Some(buf) = r.bytes(TAG_DATA_TOGGLES) {
+            self.toggles.load_snapshot_bytes(buf);
         }
 
         self.regs.update_halted();
