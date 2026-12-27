@@ -648,6 +648,15 @@ pub enum IdeDmaCommitState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdeDmaRequestState {
+    /// Device slot (0 = master, 1 = slave) that issued the pending DMA request,
+    /// latched when the request was queued (IDE 2.1+). The guest may rewrite
+    /// Device/Head while the transfer is pending, so completion must target this
+    /// slot, not the currently selected drive.
+    ///
+    /// `None` for snapshots taken before IDE 2.1, which did not record the issuing
+    /// device; restore then falls back to the restored Device/Head selection (the
+    /// pre-2.1 behavior).
+    pub device: Option<u8>,
     pub direction: IdeDmaDirection,
     pub buffer: Vec<u8>,
     pub commit: Option<IdeDmaCommitState>,
@@ -990,6 +999,10 @@ impl IdeChannelState {
                     _ => return Err(SnapshotError::InvalidFieldEncoding("ide dma commit kind")),
                 };
                 Some(IdeDmaRequestState {
+                    // Filled in from the DMA-device TLV tags (IDE 2.1+) by
+                    // `IdeControllerState::load_state`; the positional channel
+                    // encoding is unchanged so older snapshots still decode.
+                    device: None,
                     direction,
                     buffer,
                     commit,
@@ -1049,17 +1062,35 @@ impl IdeChannelState {
 
 impl IoSnapshot for IdeControllerState {
     const DEVICE_ID: [u8; 4] = *b"IDE0";
-    const DEVICE_VERSION: SnapshotVersion = SnapshotVersion::new(2, 0);
+    // 2.1: issuing-device tags for pending DMA requests (see
+    // `IdeDmaRequestState::device`). Minor bump only: the positional channel
+    // encoding is unchanged, snapshots without the new tags load with
+    // `device: None`, and older readers ignore the unknown tags.
+    const DEVICE_VERSION: SnapshotVersion = SnapshotVersion::new(2, 1);
 
     fn save_state(&self) -> Vec<u8> {
         const TAG_PCI: u16 = 1;
         const TAG_PRIMARY: u16 = 2;
         const TAG_SECONDARY: u16 = 3;
+        // IDE 2.1+: device slot that issued each channel's pending DMA request.
+        const TAG_PRIMARY_DMA_DEVICE: u16 = 4;
+        const TAG_SECONDARY_DMA_DEVICE: u16 = 5;
 
         let mut w = SnapshotWriter::new(Self::DEVICE_ID, Self::DEVICE_VERSION);
         w.field_bytes(TAG_PCI, self.pci.encode());
         w.field_bytes(TAG_PRIMARY, self.primary.encode());
         w.field_bytes(TAG_SECONDARY, self.secondary.encode());
+        if let Some(device) = self.primary.pending_dma.as_ref().and_then(|req| req.device) {
+            w.field_u8(TAG_PRIMARY_DMA_DEVICE, device);
+        }
+        if let Some(device) = self
+            .secondary
+            .pending_dma
+            .as_ref()
+            .and_then(|req| req.device)
+        {
+            w.field_u8(TAG_SECONDARY_DMA_DEVICE, device);
+        }
         w.finish()
     }
 
@@ -1067,6 +1098,9 @@ impl IoSnapshot for IdeControllerState {
         const TAG_PCI: u16 = 1;
         const TAG_PRIMARY: u16 = 2;
         const TAG_SECONDARY: u16 = 3;
+        // IDE 2.1+: device slot that issued each channel's pending DMA request.
+        const TAG_PRIMARY_DMA_DEVICE: u16 = 4;
+        const TAG_SECONDARY_DMA_DEVICE: u16 = 5;
 
         let r = SnapshotReader::parse(bytes, Self::DEVICE_ID)?;
         r.ensure_device_major(Self::DEVICE_VERSION.major)?;
@@ -1079,6 +1113,22 @@ impl IoSnapshot for IdeControllerState {
         }
         if let Some(buf) = r.bytes(TAG_SECONDARY) {
             self.secondary = IdeChannelState::decode(buf)?;
+        }
+
+        // Snapshots before IDE 2.1 have no DMA-device tags: `device` stays `None`
+        // and restore falls back to the restored Device/Head selection.
+        for (tag, channel) in [
+            (TAG_PRIMARY_DMA_DEVICE, &mut self.primary),
+            (TAG_SECONDARY_DMA_DEVICE, &mut self.secondary),
+        ] {
+            if let Some(device) = r.u8(tag)? {
+                if device > 1 {
+                    return Err(SnapshotError::InvalidFieldEncoding("ide dma device"));
+                }
+                if let Some(req) = channel.pending_dma.as_mut() {
+                    req.device = Some(device);
+                }
+            }
         }
         Ok(())
     }

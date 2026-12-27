@@ -1624,6 +1624,9 @@ impl Piix3IdePciDevice {
             });
 
             let pending_dma = chan.pending_dma.as_ref().map(|req| IdeDmaRequestState {
+                // Latched issuing device, so a snapshot taken after the guest
+                // rewrote Device/Head still completes DMA on the right drive.
+                device: Some(req.device as u8),
                 direction: match req.direction {
                     crate::busmaster::DmaDirection::ToMemory => IdeDmaDirection::ToMemory,
                     crate::busmaster::DmaDirection::FromMemory => IdeDmaDirection::FromMemory,
@@ -1781,13 +1784,18 @@ impl Piix3IdePciDevice {
 
             chan.pio_write = state.pio_write.as_ref().map(|pw| (pw.lba, pw.sectors));
 
-            // The snapshot format does not record which device queued a pending DMA
-            // request, so fall back to the restored Device/Head selection. That matches
-            // the issuing device unless the guest changed the selection after queueing
-            // the transfer and before the snapshot was taken.
-            let restored_dma_device = chan.selected_drive() as usize;
+            // IDE 2.1+ snapshots record which device queued a pending DMA request.
+            // Older snapshots do not, so fall back to the restored Device/Head
+            // selection; that matches the issuing device unless the guest changed
+            // the selection after queueing the transfer and before the snapshot.
+            let selected_drive = chan.selected_drive() as usize;
+            let device_count = chan.devices.len();
             chan.pending_dma = state.pending_dma.as_ref().map(|req| DmaRequest {
-                device: restored_dma_device,
+                device: req
+                    .device
+                    .map(usize::from)
+                    .filter(|&device| device < device_count)
+                    .unwrap_or(selected_drive),
                 direction: match req.direction {
                     IdeDmaDirection::ToMemory => crate::busmaster::DmaDirection::ToMemory,
                     IdeDmaDirection::FromMemory => crate::busmaster::DmaDirection::FromMemory,
@@ -3437,6 +3445,68 @@ mod tests {
             slave[i * 2..i * 2 + 2].copy_from_slice(&w.to_le_bytes());
         }
         assert_eq!(slave, vec![0x22u8; SECTOR_SIZE]);
+    }
+
+    #[test]
+    fn snapshot_restores_pending_dma_issuing_device_not_current_selection() {
+        // Regression: a snapshot taken while DMA is pending must remember which
+        // device issued the request, even if the guest has since selected the
+        // other drive. Restoring must not retarget the transfer to the selection
+        // stored in Device/Head.
+        let mut dev = Piix3IdePciDevice::new();
+        dev.controller.primary.pending_dma =
+            Some(DmaRequest::ata_write(0, vec![0xA5; SECTOR_SIZE], 0, 1));
+        // Guest selected the slave after queueing the master's WRITE DMA.
+        dev.controller.primary.tf.device = 0xF0;
+
+        let state = dev.snapshot_state();
+        assert_eq!(
+            state
+                .primary
+                .pending_dma
+                .as_ref()
+                .expect("pending DMA in snapshot state")
+                .device,
+            Some(0)
+        );
+
+        // Full byte-level roundtrip (IDE 2.1 DMA-device tag).
+        let bytes = dev.save_state();
+        let mut restored = Piix3IdePciDevice::new();
+        restored.load_state(&bytes).unwrap();
+        assert_eq!(
+            restored
+                .controller
+                .primary
+                .pending_dma
+                .as_ref()
+                .expect("pending DMA after restore")
+                .device,
+            0,
+            "DMA must stay targeted at the issuing master, not the selected slave"
+        );
+
+        // Pre-2.1 snapshots carry no issuing device: restore falls back to the
+        // restored Device/Head selection (slave here), as before.
+        let mut legacy_state = state;
+        legacy_state
+            .primary
+            .pending_dma
+            .as_mut()
+            .expect("pending DMA in snapshot state")
+            .device = None;
+        let mut legacy = Piix3IdePciDevice::new();
+        legacy.restore_state(&legacy_state);
+        assert_eq!(
+            legacy
+                .controller
+                .primary
+                .pending_dma
+                .as_ref()
+                .expect("pending DMA after legacy restore")
+                .device,
+            1
+        );
     }
 
     #[test]
