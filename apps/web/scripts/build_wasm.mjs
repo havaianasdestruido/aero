@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 
@@ -16,6 +16,10 @@ function usageAndExit() {
             "",
             "Environment:",
             "  AERO_WASM_PACKAGES  Comma-separated package list to build when --packages is not passed.",
+            "  AERO_REQUIRE_WASM_OPT  Set to 1/true to fail release builds when wasm-opt (Binaryen)",
+            "                     is not available, instead of warning and shipping unoptimized WASM.",
+            "                     Deploy/CI should set this so a missing Binaryen install cannot",
+            "                     silently bloat the bundle.",
         ].join("\n"),
     );
     process.exit(2);
@@ -219,27 +223,17 @@ const outDirAeroGpu = path.join(
             : "pkg-single-gpu-dev",
 );
 
-const outDirAeroJit = path.join(
-    wasmRoot,
-    variant === "threaded"
-        ? isRelease
-            ? "pkg-jit-threaded"
-            : "pkg-jit-threaded-dev"
-        : isRelease
-            ? "pkg-jit-single"
-            : "pkg-jit-single-dev",
-);
+// The JIT and D3D11 packages are always built single-threaded with private
+// memory (`threaded: false` below), so the `single` and `threaded` invocations
+// used to compile byte-identical artifacts into two different directories
+// (`pkg-jit-single` + `pkg-jit-threaded`, `pkg-single-d3d11` +
+// `pkg-threaded-d3d11`). The loaders globbed both, so production bundles
+// shipped two copies of each module and full builds paid the compile twice.
+// Both variants now write to one canonical directory; whichever variant runs
+// last simply refreshes the same artifact.
+const outDirAeroJit = path.join(wasmRoot, isRelease ? "pkg-jit-single" : "pkg-jit-single-dev");
 
-const outDirAeroD3d11 = path.join(
-    wasmRoot,
-    variant === "threaded"
-        ? isRelease
-            ? "pkg-threaded-d3d11"
-            : "pkg-threaded-d3d11-dev"
-        : isRelease
-            ? "pkg-single-d3d11"
-            : "pkg-single-d3d11-dev",
-);
+const outDirAeroD3d11 = path.join(wasmRoot, isRelease ? "pkg-single-d3d11" : "pkg-single-d3d11-dev");
 
 const packages = [
     {
@@ -464,6 +458,49 @@ function rustflagsForPkg(pkg, pkgUsesThreads) {
     return out.filter(Boolean).join(" ").trim();
 }
 
+// Resolve `wasm-opt` (Binaryen) once, instead of probing per package.
+// Release builds post-process with `-O4`; when the tool is missing the build
+// used to warn (once per package) and silently ship unoptimized WASM, which
+// is how a CI/deploy image without Binaryen bloats the bundle by ~10-25%
+// with nobody noticing. `AERO_REQUIRE_WASM_OPT=1` turns that into a hard
+// failure; deploy pipelines should set it (and install Binaryen).
+function resolveWasmOpt() {
+    const candidates = [
+        "wasm-opt",
+        // npm `binaryen` package, if a workspace ever adds it as a devDependency.
+        path.join(repoRoot, "node_modules", ".bin", "wasm-opt"),
+        path.join(repoRoot, "apps", "web", "node_modules", ".bin", "wasm-opt"),
+    ];
+    for (const candidate of candidates) {
+        const check = spawnSync(candidate, ["--version"], { stdio: "pipe", encoding: "utf8" });
+        if (check.status === 0) {
+            return { command: candidate, version: (check.stdout || "").trim() };
+        }
+    }
+    return null;
+}
+
+const requireWasmOpt = ["1", "true"].includes((process.env.AERO_REQUIRE_WASM_OPT ?? "").trim().toLowerCase());
+const wasmOpt = isRelease ? resolveWasmOpt() : null;
+if (isRelease) {
+    if (wasmOpt) {
+        console.log(`[wasm] wasm-opt: ${wasmOpt.version || wasmOpt.command}`);
+    } else if (requireWasmOpt) {
+        die(
+            "[wasm] AERO_REQUIRE_WASM_OPT is set but `wasm-opt` (Binaryen) was not found on PATH " +
+                "or in node_modules/.bin. Install Binaryen (e.g. `apt-get install -y binaryen`, " +
+                "`brew install binaryen`, or add the npm `binaryen` package) so release WASM is " +
+                "optimized, or unset AERO_REQUIRE_WASM_OPT to build without it.",
+        );
+    } else {
+        console.warn(
+            "[wasm] Warning: wasm-opt not found; skipping Binaryen optimizations. " +
+                "Install `wasm-opt` (Binaryen) for smaller/faster release builds, " +
+                "or set AERO_REQUIRE_WASM_OPT=1 to make this a hard error (recommended in CI/deploy).",
+        );
+    }
+}
+
 const baseEnv = { ...process.env };
 // Keep all builds on the repo's pinned stable toolchain by default (regardless of any
 // user-level overrides). Individual packages that need nightly (threaded/shared-memory
@@ -524,33 +561,31 @@ for (const pkg of packagesToBuild) {
         process.exit(result.status ?? 1);
     }
 
-    if (isRelease) {
+    if (isRelease && wasmOpt) {
         const wasmFile = path.join(pkg.outDir, `${pkg.outName}_bg.wasm`);
         if (existsSync(wasmFile)) {
-            const wasmOptCheck = spawnSync("wasm-opt", ["--version"], { stdio: "ignore" });
-            if (wasmOptCheck.status === 0) {
-                const wasmOptArgs = [
-                    "-O4",
-                    "--enable-simd",
-                    "--enable-bulk-memory",
-                    "--enable-reference-types",
-                    "--enable-mutable-globals",
-                    ...(pkgUsesThreads ? ["--enable-threads"] : []),
-                    "-o",
-                    `${wasmFile}.opt`,
-                    wasmFile,
-                ];
-                const wasmOpt = spawnSync("wasm-opt", wasmOptArgs, { stdio: "inherit" });
-                if ((wasmOpt.status ?? 1) !== 0) {
-                    process.exit(wasmOpt.status ?? 1);
-                }
-                renameSync(`${wasmFile}.opt`, wasmFile);
-            } else {
-                console.warn(
-                    "[wasm] Warning: wasm-opt not found; skipping Binaryen optimizations. " +
-                        "Install `wasm-opt` (Binaryen) for smaller/faster release builds.",
-                );
+            const sizeBefore = statSync(wasmFile).size;
+            const wasmOptArgs = [
+                "-O4",
+                "--enable-simd",
+                "--enable-bulk-memory",
+                "--enable-reference-types",
+                "--enable-mutable-globals",
+                ...(pkgUsesThreads ? ["--enable-threads"] : []),
+                "-o",
+                `${wasmFile}.opt`,
+                wasmFile,
+            ];
+            const wasmOptRun = spawnSync(wasmOpt.command, wasmOptArgs, { stdio: "inherit" });
+            if ((wasmOptRun.status ?? 1) !== 0) {
+                process.exit(wasmOptRun.status ?? 1);
             }
+            renameSync(`${wasmFile}.opt`, wasmFile);
+            const sizeAfter = statSync(wasmFile).size;
+            const pct = sizeBefore > 0 ? ((1 - sizeAfter / sizeBefore) * 100).toFixed(1) : "0.0";
+            console.log(
+                `[wasm] wasm-opt ${pkg.id}: ${sizeBefore} -> ${sizeAfter} bytes (-${pct}%)`,
+            );
         }
     }
 }

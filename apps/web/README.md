@@ -46,12 +46,14 @@ Each variant emits multiple wasm-pack packages under `apps/web/src/wasm/`:
   - **Single-threaded**: `apps/web/src/wasm/pkg-single-gpu/`
   - **Threaded**: `apps/web/src/wasm/pkg-threaded-gpu/`
 - Tier-1 compiler / JIT support (`aero-jit-wasm`):
-  - **Single-threaded**: `apps/web/src/wasm/pkg-jit-single/`
-  - **Threaded**: `apps/web/src/wasm/pkg-jit-threaded/`
-  - Note: the runtime loader (`apps/web/src/runtime/jit_wasm_loader.ts`) intentionally prefers the
+  - **Canonical (always single-threaded)**: `apps/web/src/wasm/pkg-jit-single/`
+  - Note: the runtime loader (`apps/web/src/runtime/jit_wasm_loader.ts`) intentionally uses the
     **single-threaded** package even in `crossOriginIsolated` / WASM-threads-capable environments,
     because a shared-memory build combined with a large `--max-memory` can cause eager allocation
-    of a multi‑GiB `SharedArrayBuffer` during instantiation.
+    of a multi‑GiB `SharedArrayBuffer` during instantiation. The `threaded` build invocation
+    writes this same artifact instead of a second, identical copy.
+- D3D11 shader-cache demo (`aero-d3d11-wasm`):
+  - **Canonical (always single-threaded)**: `apps/web/src/wasm/pkg-single-d3d11/`
 
 Dev builds are written to:
 
@@ -86,10 +88,13 @@ state, etc).
 
 ## Optional `wasm-opt`
 
-If `wasm-opt` (Binaryen) is available, release builds are post-processed with `-O4` plus the
-feature enables required by the chosen memory model (threads vs single).
+If `wasm-opt` (Binaryen) is available (on `PATH` or in `node_modules/.bin`), release builds are
+post-processed with `-O4` plus the feature enables required by the chosen memory model (threads
+vs single), and the per-package size delta is logged.
 
-If it is not installed, the build still succeeds and prints a warning.
+If it is not installed, the build still succeeds and prints a warning — the shipped WASM is then
+roughly 10–25% larger. CI/deploy must install Binaryen and set `AERO_REQUIRE_WASM_OPT=1` so a
+missing tool fails the build instead of silently bloating the bundle.
 
 ## Artifact size reporting
 

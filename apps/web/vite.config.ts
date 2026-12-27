@@ -320,9 +320,17 @@ export default defineConfig({
         ipc_demo: resolve(rootDir, "demo/ipc_demo.html"),
         webusb_diagnostics: resolve(rootDir, "webusb_diagnostics.html"),
         webgl2_fallback_demo: resolve(rootDir, "webgl2_fallback_demo.html"),
-        wddm_scanout_smoke: resolve(rootDir, "wddm-scanout-smoke.html"),
-        wddm_scanout_vram_smoke: resolve(rootDir, "wddm-scanout-vram-smoke.html"),
-        wddm_scanout_debug: resolve(rootDir, "wddm-scanout-debug.html"),
+        // Smoke/debug pages are test fixtures, not product pages: excluded
+        // from production builds unless AERO_INCLUDE_SMOKE_PAGES=1 (kept in
+        // sync with vite.harness.config.ts). The dev server still serves
+        // them from disk for local manual testing.
+        ...(process.env.AERO_INCLUDE_SMOKE_PAGES === "1"
+          ? {
+              wddm_scanout_smoke: resolve(rootDir, "wddm-scanout-smoke.html"),
+              wddm_scanout_vram_smoke: resolve(rootDir, "wddm-scanout-vram-smoke.html"),
+              wddm_scanout_debug: resolve(rootDir, "wddm-scanout-debug.html"),
+            }
+          : {}),
       },
     },
   },

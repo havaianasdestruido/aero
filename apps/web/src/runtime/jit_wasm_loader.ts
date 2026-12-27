@@ -33,13 +33,18 @@ export interface JitWasmApi {
 
 type RawJitWasmModule = any;
 
-// `wasm-pack` outputs into `web/src/wasm/pkg-jit-single` and `web/src/wasm/pkg-jit-threaded`.
+// `wasm-pack` outputs into `web/src/wasm/pkg-jit-single` (the JIT compiler is
+// always built single-threaded with private memory; see
+// `web/scripts/build_wasm.mjs`). There is no separate threaded artifact.
 //
-// These directories are generated (see `web/scripts/build_wasm.mjs`) and are not
-// necessarily present in a fresh checkout. Use `import.meta.glob` so:
+// These directories are generated and are not necessarily present in a fresh
+// checkout. Use `import.meta.glob` so:
 //  - Vite builds don't fail when the generated output is missing.
 //  - When the output *is* present, it is bundled as usual.
-const wasmImporters = import.meta.glob("../wasm/pkg-jit-*/aero_jit_wasm.js");
+// The glob is deliberately narrow (`pkg-jit-single*`, release + `-dev`): a
+// stale `pkg-jit-threaded` directory from an older build must not be bundled
+// as a second, identical copy of the module.
+const wasmImporters = import.meta.glob("../wasm/pkg-jit-single*/aero_jit_wasm.js");
 
 declare global {
   // eslint-disable-next-line no-var
@@ -58,28 +63,15 @@ function resolveWasmImporter(
     return { importer: override, wasmUrl: new URL("about:blank") };
   }
 
-  const candidates: Array<{ js: string; wasm: string }> = [];
-
-  // Note: Today the Tier-1 compiler package is always built as single-threaded (private memory),
-  // even when `build_wasm.mjs` is invoked in `threaded` mode. Some developer workflows build only
-  // the threaded wasm-pack outputs, which means `pkg-jit-threaded` may exist without
-  // `pkg-jit-single`. To keep the JIT worker robust, allow `single` initialization to fall back
-  // to `pkg-jit-threaded` if needed.
-  if (variant === "single") {
-    candidates.push(
-      { js: "../wasm/pkg-jit-single/aero_jit_wasm.js", wasm: "../wasm/pkg-jit-single/aero_jit_wasm_bg.wasm" },
-      { js: "../wasm/pkg-jit-single-dev/aero_jit_wasm.js", wasm: "../wasm/pkg-jit-single-dev/aero_jit_wasm_bg.wasm" },
-      { js: "../wasm/pkg-jit-threaded/aero_jit_wasm.js", wasm: "../wasm/pkg-jit-threaded/aero_jit_wasm_bg.wasm" },
-      { js: "../wasm/pkg-jit-threaded-dev/aero_jit_wasm.js", wasm: "../wasm/pkg-jit-threaded-dev/aero_jit_wasm_bg.wasm" },
-    );
-  } else {
-    candidates.push(
-      { js: "../wasm/pkg-jit-threaded/aero_jit_wasm.js", wasm: "../wasm/pkg-jit-threaded/aero_jit_wasm_bg.wasm" },
-      { js: "../wasm/pkg-jit-threaded-dev/aero_jit_wasm.js", wasm: "../wasm/pkg-jit-threaded-dev/aero_jit_wasm_bg.wasm" },
-      { js: "../wasm/pkg-jit-single/aero_jit_wasm.js", wasm: "../wasm/pkg-jit-single/aero_jit_wasm_bg.wasm" },
-      { js: "../wasm/pkg-jit-single-dev/aero_jit_wasm.js", wasm: "../wasm/pkg-jit-single-dev/aero_jit_wasm_bg.wasm" },
-    );
-  }
+  // The Tier-1 compiler package is always built as single-threaded (private
+  // memory), even when `build_wasm.mjs` is invoked in `threaded` mode: both
+  // invocations write the same canonical `pkg-jit-single` artifact. The
+  // requested variant therefore does not change where we look.
+  void variant;
+  const candidates: Array<{ js: string; wasm: string }> = [
+    { js: "../wasm/pkg-jit-single/aero_jit_wasm.js", wasm: "../wasm/pkg-jit-single/aero_jit_wasm_bg.wasm" },
+    { js: "../wasm/pkg-jit-single-dev/aero_jit_wasm.js", wasm: "../wasm/pkg-jit-single-dev/aero_jit_wasm_bg.wasm" },
+  ];
 
   for (const candidate of candidates) {
     const importer = wasmImporters[candidate.js];
@@ -174,10 +166,9 @@ async function loadVariant(variant: JitWasmVariant, options: { module?: WebAssem
         "SharedArrayBuffer during instantiation if the module's max memory is large (e.g. 4GiB).",
         "",
         "Build it with (from the repo root):",
-        `  npm -w web run wasm:build:${variant}`,
+        "  npm -w web run wasm:build:single",
         "",
-        "Or build both variants:",
-        "  npm -w web run wasm:build",
+        "(The threaded build writes the same canonical pkg-jit-single artifact.)"
       ].join("\n"),
     );
   }
