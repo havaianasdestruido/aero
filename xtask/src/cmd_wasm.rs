@@ -10,18 +10,45 @@ pub fn print_help() {
 Build the Rust→WASM packages used by the web app.
 
 Usage:
-  cargo xtask wasm [single|threaded|both] [dev|release]
+  cargo xtask wasm [single|threaded|both] [dev|release] [--packages <list>]
 
 Defaults:
   cargo xtask wasm both release
+
+Options:
+  --packages <list>   Comma-separated package list to build (default: all).
+                      Known packages: core,gpu,d3d11,jit
+                      Forwarded to apps/web/scripts/build_wasm.mjs, which
+                      validates the ids. Building a subset is much faster
+                      when iterating on a single package.
+
+Prerequisites (see `just setup`):
+  - Node.js (version checked via scripts/check-node-version.mjs)
+  - wasm-pack on PATH (`cargo install --locked wasm-pack`)
+  - Threaded builds only: the pinned nightly toolchain from
+    scripts/toolchains.json, with rust-src and the
+    wasm32-unknown-unknown target installed.
+  - Release builds only (optional): wasm-opt (Binaryen) for post-link
+    optimization; without it the build still succeeds, just larger.
 "
     );
 }
 
+struct WasmArgs {
+    variant: String,
+    mode: String,
+    packages: Option<String>,
+}
+
 pub fn cmd(args: Vec<String>) -> Result<()> {
-    let Some((variant, mode)) = parse_args(args)? else {
+    let Some(parsed) = parse_args(args)? else {
         return Ok(());
     };
+    let WasmArgs {
+        variant,
+        mode,
+        packages,
+    } = parsed;
 
     let repo_root = paths::repo_root()?;
     let runner = Runner::new();
@@ -59,6 +86,9 @@ pub fn cmd(args: Vec<String>) -> Result<()> {
                 .arg(&web_build_script)
                 .arg(v)
                 .arg(mode_flag);
+            if let Some(packages) = &packages {
+                cmd.arg("--packages").arg(packages);
+            }
             runner.run_step(&format!("WASM: build ({v} {mode_str})"), &mut cmd)?;
         }
         return Ok(());
@@ -68,6 +98,11 @@ pub fn cmd(args: Vec<String>) -> Result<()> {
     if variants.contains(&"threaded") {
         return Err(XtaskError::Message(
             "threaded wasm builds require `apps/web/scripts/build_wasm.mjs`".to_string(),
+        ));
+    }
+    if packages.is_some() {
+        return Err(XtaskError::Message(
+            "--packages requires `apps/web/scripts/build_wasm.mjs`".to_string(),
         ));
     }
 
@@ -96,28 +131,119 @@ pub fn cmd(args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
-fn parse_args(args: Vec<String>) -> Result<Option<(String, String)>> {
+fn parse_args(args: Vec<String>) -> Result<Option<WasmArgs>> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         print_help();
         return Ok(None);
     }
 
-    match args.as_slice() {
-        [] => Ok(Some(("both".to_string(), "release".to_string()))),
+    // Extract `--packages <list>` / `--packages=<list>` wherever it appears;
+    // the remaining positionals keep their historical meaning.
+    let mut packages: Option<String> = None;
+    let mut positional: Vec<String> = Vec::new();
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--packages" {
+            let Some(value) = iter.next() else {
+                return Err(XtaskError::Message(
+                    "--packages requires a value (run `cargo xtask wasm --help`)".to_string(),
+                ));
+            };
+            packages = Some(value);
+        } else if let Some(value) = arg.strip_prefix("--packages=") {
+            packages = Some(value.to_string());
+        } else {
+            positional.push(arg);
+        }
+    }
+    if packages.as_deref().is_some_and(|p| p.trim().is_empty()) {
+        return Err(XtaskError::Message(
+            "--packages requires a non-empty value (run `cargo xtask wasm --help`)".to_string(),
+        ));
+    }
+
+    let (variant, mode) = match positional.as_slice() {
+        [] => ("both".to_string(), "release".to_string()),
         [a] => {
             if matches!(a.as_str(), "single" | "threaded" | "both") {
-                Ok(Some((a.to_string(), "release".to_string())))
+                (a.to_string(), "release".to_string())
             } else if matches!(a.as_str(), "dev" | "release") {
-                Ok(Some(("both".to_string(), a.to_string())))
+                ("both".to_string(), a.to_string())
             } else {
-                Err(XtaskError::Message(format!(
+                return Err(XtaskError::Message(format!(
                     "unknown argument `{a}` (run `cargo xtask wasm --help`)"
-                )))
+                )));
             }
         }
-        [variant, mode] => Ok(Some((variant.to_string(), mode.to_string()))),
-        _ => Err(XtaskError::Message(
-            "too many arguments (run `cargo xtask wasm --help`)".to_string(),
-        )),
+        [variant, mode] => (variant.to_string(), mode.to_string()),
+        _ => {
+            return Err(XtaskError::Message(
+                "too many arguments (run `cargo xtask wasm --help`)".to_string(),
+            ));
+        }
+    };
+
+    Ok(Some(WasmArgs {
+        variant,
+        mode,
+        packages,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_args;
+
+    fn parse(args: &[&str]) -> (String, String, Option<String>) {
+        let parsed = parse_args(args.iter().map(|s| s.to_string()).collect())
+            .expect("parse should succeed")
+            .expect("help should not trigger");
+        (parsed.variant, parsed.mode, parsed.packages)
+    }
+
+    #[test]
+    fn defaults_unchanged() {
+        assert_eq!(
+            parse(&[]),
+            ("both".to_string(), "release".to_string(), None)
+        );
+        assert_eq!(
+            parse(&["single"]),
+            ("single".to_string(), "release".to_string(), None)
+        );
+        assert_eq!(
+            parse(&["dev"]),
+            ("both".to_string(), "dev".to_string(), None)
+        );
+        assert_eq!(
+            parse(&["threaded", "dev"]),
+            ("threaded".to_string(), "dev".to_string(), None)
+        );
+    }
+
+    #[test]
+    fn packages_flag_forms() {
+        assert_eq!(
+            parse(&["single", "dev", "--packages", "core,gpu"]),
+            (
+                "single".to_string(),
+                "dev".to_string(),
+                Some("core,gpu".to_string())
+            )
+        );
+        assert_eq!(
+            parse(&["--packages=jit", "threaded"]),
+            (
+                "threaded".to_string(),
+                "release".to_string(),
+                Some("jit".to_string())
+            )
+        );
+    }
+
+    #[test]
+    fn packages_requires_value() {
+        assert!(parse_args(vec!["--packages".to_string()]).is_err());
+        assert!(parse_args(vec!["--packages=".to_string()]).is_err());
     }
 }
