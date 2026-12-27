@@ -603,3 +603,68 @@ fn pagingbus_bulk_copy_overlap_memmove_forward_tiny_overlap_32b() -> Result<(), 
     );
     Ok(())
 }
+
+#[test]
+fn pagingbus_bulk_copy_same_address_still_checks_paging() -> Result<(), Exception> {
+    // Regression: `bulk_copy(dst == src)` used to return Ok(true) without
+    // translating, so a same-address REP MOVS over an unmapped or read-only
+    // page silently succeeded instead of faulting via the scalar fallback.
+    let mut phys = TestMemory::new(0x20000);
+    let pml4_base = 0x1000u64;
+    let pdpt_base = 0x2000u64;
+    let pd_base = 0x3000u64;
+    let pt_base = 0x4000u64;
+    let page0 = 0x5000u64;
+
+    // Page 0 mapped read-only; page 1 unmapped.
+    setup_long4_4k(
+        &mut phys,
+        pml4_base,
+        pdpt_base,
+        pd_base,
+        pt_base,
+        page0 | PTE_P | PTE_US,
+        0,
+    );
+    phys.load(page0, &[0x5A; 64]);
+
+    let mut bus = PagingBus::new(phys);
+    bus.sync(&long_state(pml4_base));
+
+    // Same-address copy on a read-only page must decline (write check).
+    assert!(!bus.bulk_copy(0, 0, 64)?);
+    // Same-address copy on an unmapped page must decline (read check).
+    assert!(!bus.bulk_copy(0x1000, 0x1000, 64)?);
+    assert_eq!(bus.inner_mut().slice(page0, 64), [0x5A; 64].as_slice());
+    Ok(())
+}
+
+#[test]
+fn pagingbus_bulk_copy_same_address_mapped_succeeds() -> Result<(), Exception> {
+    let mut phys = TestMemory::new(0x20000);
+    let pml4_base = 0x1000u64;
+    let pdpt_base = 0x2000u64;
+    let pd_base = 0x3000u64;
+    let pt_base = 0x4000u64;
+    let page0 = 0x5000u64;
+    let page1 = 0x6000u64;
+
+    setup_long4_4k(
+        &mut phys,
+        pml4_base,
+        pdpt_base,
+        pd_base,
+        pt_base,
+        page0 | PTE_P | PTE_RW | PTE_US,
+        page1 | PTE_P | PTE_RW | PTE_US,
+    );
+    let data: Vec<u8> = (0u8..128).collect();
+    phys.load(page0, &data);
+
+    let mut bus = PagingBus::new(phys);
+    bus.sync(&long_state(pml4_base));
+
+    assert!(bus.bulk_copy(0, 0, data.len())?);
+    assert_eq!(bus.inner_mut().slice(page0, data.len()), data.as_slice());
+    Ok(())
+}

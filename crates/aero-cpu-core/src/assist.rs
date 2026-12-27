@@ -496,12 +496,14 @@ fn calc_ea(
     let index = instr.memory_index();
     let scale = instr.memory_index_scale() as u64;
     let mut disp = instr.memory_displacement64() as i128;
-    if base == Register::RIP {
+    if base == Register::RIP || base == Register::EIP {
         disp -= next_ip as i128;
     }
 
     let addr_bits = if base == Register::RIP {
         64
+    } else if base == Register::EIP {
+        32
     } else if base != Register::None {
         reg_bits(base)?
     } else if index != Register::None {
@@ -509,6 +511,9 @@ fn calc_ea(
     } else {
         match instr.memory_displ_size() {
             2 => 16,
+            // Absolute disp32 in long mode sign-extends to 64 bits; see
+            // the matching note in tier0 `ops_data::calc_ea`.
+            4 if state.mode == CpuMode::Long => 64,
             4 => 32,
             8 => 64,
             _ => state.bitness(),
@@ -517,7 +522,7 @@ fn calc_ea(
 
     let mut offset: i128 = disp;
     if base != Register::None {
-        let base_val = if base == Register::RIP {
+        let base_val = if base == Register::RIP || base == Register::EIP {
             next_ip
         } else {
             state.read_reg(base)
@@ -665,16 +670,15 @@ fn msr_write(
         }
         msr::IA32_FS_BASE => {
             state.msr.write(&ctx.features, msr_index, value)?;
-            if state.mode == CpuMode::Long {
-                state.segments.fs.base = value;
-            }
+            // Keep the descriptor cache coherent with the MSR base in every
+            // mode: compatibility-mode addressing reads the cache, long-mode
+            // addressing reads the MSR, and both must name the same base.
+            state.segments.fs.base = value;
             Ok(())
         }
         msr::IA32_GS_BASE => {
             state.msr.write(&ctx.features, msr_index, value)?;
-            if state.mode == CpuMode::Long {
-                state.segments.gs.base = value;
-            }
+            state.segments.gs.base = value;
             Ok(())
         }
         msr::IA32_TSC => {
@@ -1143,6 +1147,86 @@ fn instr_mov_privileged<B: CpuBus>(
     Err(Exception::InvalidOpcode)
 }
 
+/// Architectural validation for `MOV CRn, reg` (Intel SDM, MOV to/from
+/// control registers). Raises #GP(0) *before* any state is committed, so a
+/// faulting write leaves the control registers untouched.
+///
+/// Deliberately not feature-gated beyond the reserved-bit masks: bits whose
+/// legality depends on CPUID leaves this emulator may not advertise yet
+/// (e.g. CR4.OSXSAVE) are accepted, matching the bring-up policy elsewhere
+/// (MSR writes mask unadvertised features instead of faulting).
+fn validate_mov_to_cr(state: &CpuState, dst: Register, val: u64) -> Result<(), Exception> {
+    use crate::state::{CR0_PE, CR0_PG, CR4_PAE, EFER_LMA, EFER_LME};
+
+    // CR0: PE/MP/EM/TS/ET/NE, WP, AM, NW, CD, PG. Everything else reserved.
+    const CR0_ALLOWED: u64 =
+        0x3F | (1 << 16) | (1 << 18) | (1 << 29) | (1 << 30) | (1 << 31);
+    // CR4: VME..SMXE (bits 0..=14; bit 15 reserved), FSGSBASE, PCIDE,
+    // OSXSAVE, KL, SMEP, SMAP, PKE, CET, PKS (bits 16..=24).
+    const CR4_ALLOWED: u64 = 0x7FFF | (0x1FF << 16);
+
+    match dst {
+        Register::CR0 => {
+            if val & !CR0_ALLOWED != 0 {
+                return Err(Exception::gp0());
+            }
+            // Paging cannot be enabled without protected mode.
+            if val & CR0_PG != 0 && val & CR0_PE == 0 {
+                return Err(Exception::gp0());
+            }
+            // Enabling paging with EFER.LME=1 enters IA-32e mode, which
+            // requires CR4.PAE=1 first.
+            if val & CR0_PG != 0
+                && state.msr.efer & EFER_LME != 0
+                && state.control.cr4 & CR4_PAE == 0
+            {
+                return Err(Exception::gp0());
+            }
+        }
+        Register::CR3 => {
+            // Page-table base occupies bits 12..=51 in the paging modes we
+            // model (52-bit physical addresses); bit 63 is the no-flush
+            // flag and is only defined when CR4.PCIDE=1.
+            let pcide = state.control.cr4 & (1 << 17) != 0;
+            let mut allowed = (1u64 << 52) - 1;
+            if pcide {
+                allowed |= 1u64 << 63;
+            }
+            if val & !allowed != 0 {
+                return Err(Exception::gp0());
+            }
+            // Without PCIDE, bits 0..=2 and 5..=11 are reserved (only
+            // PWT/PCD at bits 3/4 may be set below the page-table base).
+            if !pcide && val & 0xFE7 != 0 {
+                return Err(Exception::gp0());
+            }
+        }
+        Register::CR4 => {
+            if val & !CR4_ALLOWED != 0 {
+                return Err(Exception::gp0());
+            }
+            // CR4.PAE cannot be cleared while IA-32e mode is active.
+            if state.msr.efer & EFER_LMA != 0 && val & CR4_PAE == 0 {
+                return Err(Exception::gp0());
+            }
+            // CR4.LA57 cannot change while paging is enabled.
+            if state.control.cr0 & CR0_PG != 0
+                && (val ^ state.control.cr4) & (1 << 12) != 0
+            {
+                return Err(Exception::gp0());
+            }
+        }
+        Register::CR8 => {
+            // Only the low 4 bits (task priority) exist.
+            if val > 0xF {
+                return Err(Exception::gp0());
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn instr_mov_cr_dr<B: CpuBus>(
     state: &mut CpuState,
     bus: &mut B,
@@ -1154,6 +1238,7 @@ fn instr_mov_cr_dr<B: CpuBus>(
     if is_ctrl_reg(dst) {
         // mov crX, reg
         let val = state.read_reg(src);
+        validate_mov_to_cr(state, dst, val)?;
         match dst {
             Register::CR0 => state.control.cr0 = val,
             Register::CR2 => state.control.cr2 = val,

@@ -448,6 +448,28 @@ impl Cpu {
 
     pub fn mov_to_cr(&mut self, cr: u8, val: u64) -> Result<(), Exception> {
         self.require_cpl0()?;
+        // Same reserved-bit / combination validation as the canonical
+        // assist path (`assist::validate_mov_to_cr`): fault before commit.
+        const CR0_ALLOWED: u64 =
+            0x3F | (1 << 16) | (1 << 18) | (1 << 29) | (1 << 30) | (1 << 31);
+        const CR4_ALLOWED: u64 = 0x7FFF | (0x1FF << 16);
+        match cr {
+            0 if val & !CR0_ALLOWED != 0
+                || (val & (1 << 31) != 0 && val & 1 == 0) =>
+            {
+                return Err(Exception::gp0());
+            }
+            3 if val & !((1u64 << 52) - 1) != 0 => {
+                return Err(Exception::gp0());
+            }
+            4 if val & !CR4_ALLOWED != 0 => {
+                return Err(Exception::gp0());
+            }
+            8 if val > 0xF => {
+                return Err(Exception::gp0());
+            }
+            _ => {}
+        }
         match cr {
             0 => self.cr0 = val,
             2 => self.cr2 = val,

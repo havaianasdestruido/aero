@@ -146,6 +146,16 @@ pub const EFER_NXE: u64 = 1 << 11;
 /// remains stable, but expose MSR indices and helpers from this module.
 pub type MsrState = state::MsrState;
 
+/// 48-bit canonical-address check for FS/GS base MSRs (LA57 is not modeled).
+fn is_canonical_48(addr: u64) -> bool {
+    let sign = (addr >> 47) & 1;
+    if sign == 0 {
+        (addr >> 48) == 0
+    } else {
+        (addr >> 48) == 0xFFFF
+    }
+}
+
 impl state::MsrState {
     /// Read an MSR value.
     ///
@@ -237,14 +247,29 @@ impl state::MsrState {
                 Ok(())
             }
             IA32_FS_BASE => {
+                // Non-canonical base values raise #GP(0) and leave the
+                // previous base untouched.
+                if !is_canonical_48(value) {
+                    return Err(Exception::gp0());
+                }
                 self.fs_base = value;
                 Ok(())
             }
             IA32_GS_BASE => {
+                // Non-canonical base values raise #GP(0) and leave the
+                // previous base untouched.
+                if !is_canonical_48(value) {
+                    return Err(Exception::gp0());
+                }
                 self.gs_base = value;
                 Ok(())
             }
             IA32_KERNEL_GS_BASE => {
+                // Non-canonical base values raise #GP(0) and leave the
+                // previous base untouched.
+                if !is_canonical_48(value) {
+                    return Err(Exception::gp0());
+                }
                 self.kernel_gs_base = value;
                 Ok(())
             }

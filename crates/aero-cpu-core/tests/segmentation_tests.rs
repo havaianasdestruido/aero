@@ -633,3 +633,51 @@ fn tss64_read_helpers_enforce_tr_limit() {
     cpu.load_tr(&mut bus, 0x10).unwrap();
     assert_eq!(cpu.tss64_iomap_base(&mut bus), Err(Exception::ts(0)));
 }
+
+#[test]
+fn long_mode_fs_gs_selector_load_updates_msr_base() {
+    // Regression: loading FS/GS with a selector in long mode updated only
+    // the descriptor cache, while long-mode addressing reads the MSR base,
+    // so `mov fs, ax` had no effect on fs:-relative accesses. A null
+    // selector load must likewise clear the MSR base.
+    let mut cpu = CpuState::new(CpuMode::Real);
+    cpu.set_protected_enable(true);
+
+    let mut bus = FlatTestBus::new(0x2000);
+    let gdt_base = 0x100;
+    let null = 0u64;
+    let code64 = make_descriptor(0, 0xFFFFF, 0xA, true, 0, true, false, true, false, true);
+    let data = make_descriptor(
+        0x1234_5000,
+        0xFFFFF,
+        0x2,
+        true,
+        0,
+        true,
+        false,
+        false,
+        true,
+        true,
+    );
+    setup_gdt(&mut bus, gdt_base, &[null, code64, data]);
+    cpu.set_gdtr(gdt_base, (3 * 8 - 1) as u16);
+
+    cpu.set_cr4(cpu.control.cr4 | CR4_PAE);
+    cpu.set_efer(cpu.msr.efer | EFER_LME);
+    cpu.set_cr0(cpu.control.cr0 | CR0_PG);
+    cpu.load_seg(&mut bus, Seg::CS, 0x08, LoadReason::FarControlTransfer)
+        .unwrap();
+    assert_eq!(cpu.cpu_mode(), CpuMode::Long);
+
+    cpu.msr.fs_base = 0xFFFF_8000_0000_0000;
+    cpu.load_seg(&mut bus, Seg::FS, 0x10, LoadReason::Data)
+        .unwrap();
+    assert_eq!(cpu.msr.fs_base, 0x1234_5000);
+    assert_eq!(cpu.seg_base(Seg::FS), 0x1234_5000);
+
+    cpu.msr.gs_base = 0xFFFF_8000_0000_2000;
+    cpu.load_seg(&mut bus, Seg::GS, 0x0000, LoadReason::Data)
+        .unwrap();
+    assert_eq!(cpu.msr.gs_base, 0);
+    assert_eq!(cpu.seg_base(Seg::GS), 0);
+}
