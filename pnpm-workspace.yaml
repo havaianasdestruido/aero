@@ -21,3 +21,4 @@ onlyBuiltDependencies:
   - "@swc/core"
   - msgpackr-extract
   - msgpackr
+trustLockfile: true

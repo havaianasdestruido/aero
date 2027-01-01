@@ -31,3 +31,5 @@ require (
 	golang.org/x/sys v0.30.0 // indirect
 	golang.org/x/time v0.10.0 // indirect
 )
+
+replace golang.org/x/crypto v0.33.0 => patch.socket.dev/gopatch/8a9d9126-90e5-4446-95f0-fd8690cef3a7 v0.33.0-socketpatch.1
